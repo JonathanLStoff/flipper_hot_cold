@@ -1,2 +1,200 @@
-# flipper_hot_cold
-Helps you find things! Choose a wireless type (wifi, bluetooth, etc) and the flipper will tell you when you get closer to the device.
+# flipper_hot_cold - Hot/Cold Wireless Tracker
+
+A Flipper Zero app that plays "hot and cold" with wireless signals: pick a
+radio type, optionally pick a specific device/frequency/channel, then hit
+**GO** and the screen shows a big live number that climbs as you get
+closer and falls as you move away - like a metal detector, but for WiFi,
+Bluetooth, Sub-GHz, Infrared, RFID, and NFC.
+
+```text
+ WiFi  Ch 6                    <- header: type + config
+------------------------------
+          -47                  <- big number: dBm, or a 0-100% score
+        [######----]           <- proximity bar
+           HOT!                <- hot/cold word
+```
+
+## How it works
+
+The Flipper Zero has its own radios for **Bluetooth, Sub-GHz, Infrared,
+125kHz RFID, and NFC** - those run entirely on-device using the Flipper's
+built-in hardware. It has **no WiFi radio**, though, so **WiFi tracking
+needs an ESP32 Marauder board** wired to the Flipper's GPIO header,
+running the **stock, unmodified
+[ESP32Marauder](https://github.com/justcallmekoko/ESP32Marauder) firmware**
+- there's no companion sketch of ours to flash. The Flipper drives it
+entirely through Marauder's own serial CLI (`scanall`, `list -a`,
+`foxhunt -w`, `stopscan`...) - see
+[`src/helpers/esp32_uart.c`](src/helpers/esp32_uart.c) for the client and
+[`esp32_firmware/README.md`](esp32_firmware/README.md) for exactly which
+commands are used and why, including a couple of real limitations that
+fall out of Marauder's own CLI (no BSSID over serial, so no MAC/vendor
+lookup for WiFi; channel selection is a hint, not a hard restriction).
+
+Bluetooth does **not** go through the ESP32: stock Flipper firmware has no
+public BLE central/scan API (only peripheral/advertising, for pairing with
+a phone), so there was nothing for Marauder's `blescan` to plug into on
+the Flipper side. Instead, [`src/helpers/ble_scan.c`](src/helpers/ble_scan.c)
+uses the Flipper's own radio in raw RX test mode
+(`furi_hal_bt_start_rx`/`furi_hal_bt_get_rssi`, the same primitive used
+for RF certification) to read undecoded BLE channel activity - like the
+Sub-GHz mode, it tells you "how much signal is on this channel", not which
+specific device it's from, so **Bluetooth has no device picker**.
+
+| Type | Radio used | Extra hardware |
+| --- | --- | --- |
+| WiFi | ESP32 Marauder's `scanall`/`list -a`/`foxhunt -w` | **ESP32 Marauder board, stock firmware** |
+| Bluetooth | Flipper's built-in radio, raw RX + RSSI (undecoded channel activity) | - |
+| Sub-GHz | Flipper's built-in CC1101 | - |
+| Infrared | Flipper's built-in IR receiver | - |
+| RFID (125kHz) | Flipper's built-in LF coil | - |
+| NFC (13.56MHz) | Flipper's built-in NFC front end | - |
+
+## Menu flow
+
+1. **Type** - WiFi, Bluetooth, Sub-GHz, Infrared, RFID, or NFC.
+2. **Configure** (rows shown depend on the type you picked):
+   - **Device** *(WiFi only)* - opens a live scan list of nearby SSIDs (or
+     "(hidden network)"). Bluetooth has no device picker - see above.
+   - **Channel** *(WiFi and Bluetooth)* - WiFi: a specific channel (1-14)
+     or **All** to hop, best-effort (Marauder's own scan loop re-hops
+     regardless). Bluetooth: one of the 3 BLE advertising channels
+     (37/38/39) or **All** to hop - a real, hard restriction here, since
+     the Flipper's own radio can only listen on one at a time.
+   - **Frequency** *(Sub-GHz only)* - a common ISM frequency, or **All**
+     to sweep a preset list (300-915MHz) looking for activity.
+   - **IR Mode** *(Infrared only)* - **Data** (only count fully decoded
+     remote-control protocol messages) or **All** (any raw IR pulses at
+     all, decoded or not).
+   - *(RFID/NFC have no options here - both are inherently short range and
+     just report whether a tag is currently in range.)*
+   - **Min Signal** - a threshold below which the reading is flagged as
+     "too far" (dBm for WiFi/Bluetooth/Sub-GHz, a 0-100% closeness score
+     for Infrared/RFID/NFC, since those don't have a real signal strength
+     to read).
+   - **Sound** - On/Off. When on, the GO screen beeps once you're *really*
+     close (not continuously - see below).
+   - **GO** - starts tracking with the above config.
+3. **GO screen** - continuously scans/sniffs and shows a big number (dBm
+   or %), a proximity bar, a HOT/COLD word, an LED color tier
+   (red/yellow/green), and - if Sound is on - a rising-pitch beep once
+   you're in the top tier ("ON TOP OF IT!"), so a near-hit doesn't turn
+   into a constant drone. WiFi readings refresh every ~2 seconds (faster
+   polling floods Marauder's serial link); everything else, including
+   Bluetooth, updates every tick since it's all native radio reads. Press
+   **Back** to stop and return to the config screen.
+
+## Repository layout
+
+```text
+application.fam                  Flipper app manifest (ufbt/fbt)
+src/                              Flipper app source (C)
+  hot_cold.c                      Entry point
+  hot_cold_i.h                    Shared app struct/types
+  scenes/                         Scene manager: TypeSelect, Configure, DeviceScan, Go
+  views/go_view.c                 The big-number/proximity-bar canvas view
+  helpers/
+    wireless_type.h               The 6 radio types + which fields each one needs
+    esp32_uart.c/.h                Client for the ESP32 Marauder board's own serial CLI (WiFi only)
+    ble_scan.c/.h                  Native Bluetooth RSSI meter (furi_hal_bt raw RX)
+    subghz_scan.c/.h               Native CC1101 RSSI sweep
+    infrared_scan.c/.h             Native IR presence detector
+    rfid_scan.c/.h                 Native 125kHz RFID presence detector
+    nfc_scan.c/.h                  Native NFC presence detector
+    signal_source.c/.h             Unifies all 6 into one poll() interface
+icons/hot_cold_10px.png           App list icon
+esp32_firmware/README.md          Wiring + which Marauder CLI commands are used (no code - stock firmware)
+scripts/install_to_sd.py          Copies the built .fap onto the Flipper
+Makefile                          Wires the above together
+```
+
+`mac-address-vendor-database/`, `tools/build_vendor_db.py`, and
+`vendor_db/` are leftovers from an earlier design that resolved MAC
+addresses to vendor names for a Bluetooth device picker - neither WiFi nor
+Bluetooth can supply a MAC over the current protocols (see "How it works"
+above), so nothing in the app calls into them anymore. Left in place in
+case WiFi vendor lookup gets wired up later (Marauder's `info -a <idx>`
+does return a BSSID, just not in the live discovery list this app polls),
+but safe to delete if you don't need that.
+
+## Setup
+
+You'll need:
+
+- A Flipper Zero.
+- An ESP32 Marauder board if you want WiFi tracking, flashed with the
+  **stock** [ESP32Marauder](https://github.com/justcallmekoko/ESP32Marauder)
+  firmware (not something built from this repo) and wired to the Flipper's
+  GPIO header - see [`esp32_firmware/README.md`](esp32_firmware/README.md)
+  for pinout and flashing links. Not needed for Bluetooth/Sub-GHz/IR/RFID/NFC.
+- Python 3.9+.
+
+```sh
+make setup     # pip install -r requirements.txt, then `ufbt update` to pull the Flipper SDK
+make build     # builds the .fap
+```
+
+`ufbt build` doesn't drop the `.fap` inside this project - it builds into
+`~/.ufbt/build/hot_cold.fap`, a per-user cache shared across every ufbt app
+you build. `make install`/`make launch` know where to find it; you only
+need the path yourself if you're scripting around this repo.
+
+### Installing
+
+The most reliable way to get the app onto the Flipper is to mount its SD
+card as a regular drive (pull the card and use a reader, or use qFlipper's
+file browser mount) and point the installer at it:
+
+```sh
+make install SD=E:\           # Windows drive letter
+make install SD=/media/flipper-sd   # Linux/macOS mount point
+```
+
+That copies `~/.ufbt/build/hot_cold.fap` -> `<sd>/apps/GPIO/hot_cold.fap`.
+
+There's also an experimental USB-serial path (`make install PORT=COM5`,
+via the optional `pyflipper` dependency) for when you don't want to pull
+the SD card, and `make launch` to build-and-run directly over USB via
+`ufbt launch`. Both need the app to already be built (`make build`); the
+serial path is best-effort - if it fails, fall back to `SD=`.
+
+### ESP32 Marauder board
+
+There's nothing to build for it - flash the stock ESP32Marauder firmware
+using its own releases/web flasher, then wire it up. See
+[`esp32_firmware/README.md`](esp32_firmware/README.md) for links, pinout,
+and exactly which Marauder CLI commands this app relies on.
+
+### Releases
+
+Pushing to a branch named `rel-*` (e.g. `rel-1.0.0`) triggers
+[`.github/workflows/release.yml`](.github/workflows/release.yml), which
+checks out the repo (submodules included - `mac-address-vendor-database/`
+is a git submodule, just a reference to its own repo, not content copied
+in here), runs `make setup && make build` on a clean Ubuntu runner, and
+publishes/updates a GitHub Release named after the branch with
+`hot_cold.fap` attached. Re-pushing to the same `rel-*` branch (or
+re-running the workflow manually) replaces that release's asset rather
+than failing on a duplicate tag.
+
+## A note on the Flipper SDK surface
+
+This targets the standard `ufbt`/firmware SDK API (scene manager, view
+dispatcher, `furi_hal_serial`, `furi_hal_subghz`, `furi_hal_bt`,
+`infrared_worker`, `lfrfid_worker`, the low-level `Nfc` transport). It's
+been built and verified clean (zero warnings, `-Werror` and all) against
+SDK/API 87.1 (firmware 1.4.3) via `ufbt build`. Most of that surface is
+stable across releases, but the Sub-GHz/Bluetooth/Infrared/RFID/NFC helper
+files (`src/helpers/subghz_scan.c`, `ble_scan.c`, `infrared_scan.c`,
+`rfid_scan.c`, `nfc_scan.c`) touch lower-level radio APIs that **can**
+still shift between firmware versions and forks (official vs.
+Momentum/Unleashed/etc) - if `ufbt build` reports an error there on your
+firmware, check the exact symbol against your pinned SDK
+(`~/.ufbt/current/sdk_headers`); the surrounding logic shouldn't need to
+change, just the specific API names.
+
+## License
+
+No license has been chosen yet for this project's own code. The bundled
+`mac-address-vendor-database/` is MIT-licensed (see its own `LICENSE`
+file).

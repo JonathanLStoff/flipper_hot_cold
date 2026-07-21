@@ -1,0 +1,110 @@
+#include "go_view.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+struct GoView {
+    View* view;
+};
+
+static const char* hot_cold_word(int32_t percent, bool valid) {
+    if(!valid) return "SEARCHING...";
+    if(percent >= 85) return "ON TOP OF IT!";
+    if(percent >= 65) return "HOT!";
+    if(percent >= 40) return "WARM";
+    if(percent >= 15) return "COLD";
+    return "FREEZING";
+}
+
+static void go_view_draw_callback(Canvas* canvas, void* model) {
+    GoViewModel* m = model;
+
+    canvas_clear(canvas);
+    canvas_set_color(canvas, ColorBlack);
+
+    // --- header: type + config summary ---
+    canvas_set_font(canvas, FontSecondary);
+    char header[80];
+    snprintf(header, sizeof(header), "%s  %s", m->type_name, m->config_summary);
+    canvas_draw_str(canvas, 2, 9, header);
+    canvas_draw_line(canvas, 0, 11, 128, 11);
+
+    if(!m->link_ok) {
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignCenter, "No ESP32 link");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas, 64, 42, AlignCenter, AlignCenter, "Check wiring & firmware");
+        return;
+    }
+
+    // --- big number ---
+    char big[16];
+    if(!m->valid) {
+        snprintf(big, sizeof(big), "--");
+    } else if(m->is_dbm) {
+        snprintf(big, sizeof(big), "%ld", (long)m->value);
+    } else {
+        snprintf(big, sizeof(big), "%ld%%", (long)m->value);
+    }
+    canvas_set_font(canvas, FontBigNumbers);
+    canvas_draw_str_aligned(canvas, 64, 34, AlignCenter, AlignCenter, big);
+
+    if(m->valid && m->is_dbm) {
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 118, 34, AlignRight, AlignCenter, "dBm");
+    }
+
+    // --- proximity bar ---
+    int32_t percent = m->percent;
+    if(percent < 0) percent = 0;
+    if(percent > 100) percent = 100;
+    const uint8_t bar_x = 4, bar_y = 46, bar_w = 120, bar_h = 8;
+    canvas_draw_frame(canvas, bar_x, bar_y, bar_w, bar_h);
+    uint8_t fill_w = (uint8_t)((bar_w - 2) * percent / 100);
+    if(fill_w > 0) {
+        canvas_draw_box(canvas, bar_x + 1, bar_y + 1, fill_w, bar_h - 2);
+    }
+
+    // --- hot/cold word ---
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str_aligned(
+        canvas, 64, 58, AlignCenter, AlignCenter, hot_cold_word(percent, m->valid));
+
+    if(m->below_threshold) {
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 4, 58, AlignLeft, AlignCenter, "!");
+    }
+
+    // --- target/footer line (small, top-right corner to not clash) ---
+    if(m->target_line[0] != '\0') {
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 124, 9, AlignRight, AlignCenter, "*");
+    }
+}
+
+GoView* go_view_alloc(void) {
+    GoView* go_view = malloc(sizeof(GoView));
+    go_view->view = view_alloc();
+    view_allocate_model(go_view->view, ViewModelTypeLocking, sizeof(GoViewModel));
+    view_set_draw_callback(go_view->view, go_view_draw_callback);
+
+    with_view_model(
+        go_view->view, GoViewModel * model, { memset(model, 0, sizeof(GoViewModel)); }, false);
+
+    return go_view;
+}
+
+void go_view_free(GoView* go_view) {
+    view_free(go_view->view);
+    free(go_view);
+}
+
+View* go_view_get_view(GoView* go_view) {
+    return go_view->view;
+}
+
+void go_view_set_model(GoView* go_view, const GoViewModel* new_model) {
+    with_view_model(
+        go_view->view, GoViewModel * model, { *model = *new_model; }, true);
+}

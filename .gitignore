@@ -1,0 +1,13 @@
+# Flipper build toolchain/output
+.ufbt/
+dist/
+build/
+
+# Python
+__pycache__/
+*.pyc
+
+# Generated (rebuild with `make vendor-db`) - comment this out if you'd
+# rather commit the generated CSV directly.
+# vendor_db/oui_vendors.csv
+.claude/
