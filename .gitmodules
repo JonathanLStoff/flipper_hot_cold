@@ -1,0 +1,3 @@
+[submodule "mac-address-vendor-database"]
+	path = mac-address-vendor-database
+	url = https://github.com/uxmansarwar/mac-address-vendor-database.git
