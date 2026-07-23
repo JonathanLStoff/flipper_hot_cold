@@ -1,4 +1,5 @@
 #include "infrared_scan.h"
+#include "applog.h"
 #include <infrared_worker.h>
 #include <stdlib.h>
 
@@ -43,6 +44,7 @@ void infrared_scan_free(InfraredScan* scan) {
 }
 
 void infrared_scan_start(InfraredScan* scan, IrMode mode) {
+    applog("infrared_scan_start: mode=%d", mode);
     scan->mode = mode;
     scan->last_hit_tick = 0;
 
@@ -59,6 +61,7 @@ void infrared_scan_start(InfraredScan* scan, IrMode mode) {
 
 void infrared_scan_stop(InfraredScan* scan) {
     if(!scan->running) return;
+    applog("infrared_scan_stop");
     infrared_worker_rx_stop(scan->worker);
     scan->running = false;
 }

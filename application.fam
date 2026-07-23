@@ -13,6 +13,7 @@ App(
     requires=[
         "gui",
         "notification",
+        "storage",
     ],
     # ufbt's default sources=["*.c*"] recursively globs the whole repo -
     # since it matches any extension starting with "c" it also picks up

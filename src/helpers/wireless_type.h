@@ -15,11 +15,10 @@ typedef enum {
 } WirelessType;
 
 // WiFi is scanned over UART by the ESP32 Marauder board (Flipper has no
-// WiFi radio of its own). Bluetooth, Sub-GHz, Infrared, RFID, and NFC all
-// use the Flipper's own radios - see helpers/ble_scan.h for why Bluetooth
-// doesn't go through the ESP32 too (stock firmware has no BLE
-// central/scan API, so Marauder's `blescan` had nothing to plug into on
-// the Flipper side).
+// WiFi radio of its own; most Marauder boards also have no Bluetooth
+// radio at all, so Bluetooth can't ride along on the same board - see
+// helpers/ble_scan.c). Sub-GHz, Infrared, RFID, and NFC use the Flipper's
+// own radios.
 static inline bool wireless_type_needs_esp32(WirelessType type) {
     return type == WirelessTypeWifi;
 }
@@ -33,19 +32,19 @@ static inline bool wireless_type_has_dbm_rssi(WirelessType type) {
            type == WirelessTypeSubGhz;
 }
 
-// WiFi only - Bluetooth's native RSSI meter (helpers/ble_scan.h) can't
-// identify individual devices, only "how much BLE activity is on this
-// channel", so there's no device list to pick from.
+// WiFi only: Bluetooth's reading comes from the Flipper's own radio in
+// raw Direct Test Mode (see helpers/ble_scan.c), which only ever reports
+// "how much energy is on this channel" - there's no way to attribute that
+// to one specific device, so no device picker for it.
 static inline bool wireless_type_has_device_target(WirelessType type) {
     return type == WirelessTypeWifi;
 }
 
 // WiFi: a best-effort hint, not a hard restriction - Marauder's own
 // `scanall` background loop re-hops channels regardless of `channel -s`;
-// see the comment at the top of helpers/esp32_uart.h.
-// Bluetooth: a real, hard restriction - helpers/ble_scan.h parks the
-// Flipper's own radio on exactly one of the 3 BLE advertising channels
-// (or hops all 3 for "All").
+// see the comment at the top of helpers/esp32_uart.h. Bluetooth: a real,
+// hard restriction - the Flipper's own radio can only listen on one of
+// the 3 BLE advertising channels (37/38/39) at a time in test mode.
 static inline bool wireless_type_has_channel(WirelessType type) {
     return type == WirelessTypeWifi || type == WirelessTypeBluetooth;
 }
@@ -58,9 +57,16 @@ static inline bool wireless_type_has_ir_mode(WirelessType type) {
     return type == WirelessTypeInfrared;
 }
 
-// RFID / NFC: per the spec, no target-config options at all.
+// NFC only: Reader (detect a passive tag/card - the default) or Card
+// (emulate one, so a *reader* - e.g. a phone polling for a card - can
+// detect the Flipper instead). See the big comment in helpers/nfc_scan.c.
+static inline bool wireless_type_has_nfc_mode(WirelessType type) {
+    return type == WirelessTypeNfc;
+}
+
+// RFID: per the spec, no target-config options at all.
 static inline bool wireless_type_has_no_target_options(WirelessType type) {
-    return type == WirelessTypeRfid || type == WirelessTypeNfc;
+    return type == WirelessTypeRfid;
 }
 
 typedef enum {

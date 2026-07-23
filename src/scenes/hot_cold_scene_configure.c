@@ -6,15 +6,17 @@
 
 // One VariableItemList screen whose visible rows change with
 // app->wireless_type: Device+Channel for WiFi, Channel only for Bluetooth
-// (its native RSSI meter can't identify a device to put in a picker),
-// Frequency for Sub-GHz, IR Mode for Infrared, nothing extra for RFID/NFC
-// - then Minimum Signal, Sound, and GO rows are always present.
+// (its raw-RX reading can't identify a device to put in a picker - see
+// helpers/ble_scan.c), Frequency for Sub-GHz, IR Mode for Infrared, NFC
+// Mode for NFC, nothing extra for RFID - then Minimum Signal, Sound, and
+// GO rows are always present.
 
 typedef enum {
     ConfigureRowDevice,
     ConfigureRowChannel,
     ConfigureRowFrequency,
     ConfigureRowIrMode,
+    ConfigureRowNfcMode,
     ConfigureRowMinSignal,
     ConfigureRowSound,
     ConfigureRowGo,
@@ -30,11 +32,19 @@ static size_t configure_row_map_count;
 static void configure_update_device_text(HotColdApp* app, VariableItem* item) {
     if(!app->target_selected) {
         variable_item_set_current_value_text(item, "<Select>");
-    } else if(app->target_name[0] != '\0') {
-        variable_item_set_current_value_text(item, app->target_name);
-    } else {
-        variable_item_set_current_value_text(item, "(hidden network)");
+        return;
     }
+
+    char text[64];
+    const char* ap_name = app->target_name[0] != '\0' ? app->target_name : "(hidden network)";
+    if(app->target_is_client) {
+        // Tracking is always AP-based under the hood (see esp32_uart.h) -
+        // make that visible here so it's not surprising on the GO screen.
+        snprintf(text, sizeof(text), "%s (via %s)", ap_name, app->target_mac);
+    } else {
+        snprintf(text, sizeof(text), "%s", ap_name);
+    }
+    variable_item_set_current_value_text(item, text);
 }
 
 // WiFi: 1-14 or All - best-effort, sent to the ESP32 as `channel -s <n>`,
@@ -82,6 +92,13 @@ static void configure_ir_mode_changed(VariableItem* item) {
     uint8_t index = variable_item_get_current_value_index(item);
     app->ir_mode = (index == 0) ? IrModeData : IrModeAll;
     variable_item_set_current_value_text(item, app->ir_mode == IrModeData ? "Data" : "All");
+}
+
+static void configure_nfc_mode_changed(VariableItem* item) {
+    HotColdApp* app = variable_item_get_context(item);
+    uint8_t index = variable_item_get_current_value_index(item);
+    app->nfc_mode = (index == 0) ? NfcScanModeReader : NfcScanModeCard;
+    variable_item_set_current_value_text(item, app->nfc_mode == NfcScanModeReader ? "Reader" : "Card");
 }
 
 static void configure_min_signal_changed(VariableItem* item) {
@@ -178,6 +195,13 @@ void hot_cold_scene_configure_on_enter(void* context) {
         variable_item_set_current_value_index(item, app->ir_mode == IrModeData ? 0 : 1);
         configure_ir_mode_changed(item);
         configure_row_map[configure_row_map_count++] = ConfigureRowIrMode;
+    }
+
+    if(wireless_type_has_nfc_mode(app->wireless_type)) {
+        item = variable_item_list_add(list, "NFC Mode", 2, configure_nfc_mode_changed, app);
+        variable_item_set_current_value_index(item, app->nfc_mode == NfcScanModeReader ? 0 : 1);
+        configure_nfc_mode_changed(item);
+        configure_row_map[configure_row_map_count++] = ConfigureRowNfcMode;
     }
 
     // Minimum signal - always shown, unit depends on type.

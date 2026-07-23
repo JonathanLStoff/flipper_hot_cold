@@ -30,11 +30,13 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
     canvas_draw_line(canvas, 0, 11, 128, 11);
 
     if(!m->link_ok) {
+        const char* title = m->link_error_title[0] != '\0' ? m->link_error_title : "No ESP32 link";
+        const char* detail =
+            m->link_error_detail[0] != '\0' ? m->link_error_detail : "Check wiring & firmware";
         canvas_set_font(canvas, FontPrimary);
-        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignCenter, "No ESP32 link");
+        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignCenter, title);
         canvas_set_font(canvas, FontSecondary);
-        canvas_draw_str_aligned(
-            canvas, 64, 42, AlignCenter, AlignCenter, "Check wiring & firmware");
+        canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignCenter, detail);
         return;
     }
 
@@ -76,10 +78,10 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
         canvas_draw_str_aligned(canvas, 4, 58, AlignLeft, AlignCenter, "!");
     }
 
-    // --- target/footer line (small, top-right corner to not clash) ---
-    if(m->target_line[0] != '\0') {
+    // --- corner label (small, top-right, e.g. the channel) ---
+    if(m->corner_text[0] != '\0') {
         canvas_set_font(canvas, FontSecondary);
-        canvas_draw_str_aligned(canvas, 124, 9, AlignRight, AlignCenter, "*");
+        canvas_draw_str_aligned(canvas, 126, 9, AlignRight, AlignCenter, m->corner_text);
     }
 }
 

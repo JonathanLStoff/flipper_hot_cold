@@ -18,6 +18,10 @@ static HotColdApp* hot_cold_app_alloc(void) {
 
     app->gui = furi_record_open(RECORD_GUI);
     app->notifications = furi_record_open(RECORD_NOTIFICATION);
+    app->storage = furi_record_open(RECORD_STORAGE);
+
+    applog_init(app->storage);
+    applog("app starting");
 
     app->scene_manager = scene_manager_alloc(&hot_cold_scene_handlers, app);
 
@@ -42,9 +46,11 @@ static HotColdApp* hot_cold_app_alloc(void) {
 
     app->esp32 = esp32_uart_alloc();
     app->signal_source = signal_source_alloc(app->esp32);
+    app->mac_vendor_db = mac_vendor_db_alloc(app->storage);
 
     app->wireless_type = WirelessTypeWifi;
     app->ir_mode = IrModeAll;
+    app->nfc_mode = NfcScanModeReader;
     app->min_signal_index = 0;
     app->sound_enabled = true;
 
@@ -64,9 +70,14 @@ static void hot_cold_app_free(HotColdApp* app) {
     view_dispatcher_free(app->view_dispatcher);
     scene_manager_free(app->scene_manager);
 
+    mac_vendor_db_free(app->mac_vendor_db);
     signal_source_free(app->signal_source);
     esp32_uart_free(app->esp32);
 
+    applog("app exiting");
+    applog_free();
+
+    furi_record_close(RECORD_STORAGE);
     furi_record_close(RECORD_NOTIFICATION);
     furi_record_close(RECORD_GUI);
 

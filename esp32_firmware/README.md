@@ -2,9 +2,10 @@
 
 This board is only needed for **WiFi** tracking. Bluetooth uses the
 Flipper's own radio instead (see
-[`src/helpers/ble_scan.c`](../src/helpers/ble_scan.c)) since stock Flipper
-firmware has no BLE central/scan API for Marauder's `blescan` to plug
-into.
+[`src/helpers/ble_scan.c`](../src/helpers/ble_scan.c)) - most Marauder
+boards are built on an ESP32-S2, which is WiFi-only silicon with no
+Bluetooth radio at all, so there's no `blescan` to plug into on this
+board even if we wanted to route Bluetooth through it too.
 
 The Flipper app talks directly to the **stock, unmodified**
 [justcallmekoko/ESP32Marauder](https://github.com/justcallmekoko/ESP32Marauder)
@@ -50,27 +51,37 @@ a few places), and is implemented in
 | Action | Command(s) sent | What comes back |
 | --- | --- | --- |
 | Connectivity check | `channel` | A bare channel number - Marauder always echoes it, even with no args, so it doubles as a side-effect-free ping. |
-| WiFi discovery | `scanall`, then `list -a` every ~2s | `[<idx>][CH:<ch>] <essid> <rssi>` per AP |
-| WiFi tracking | `foxhunt -w <idx>`, then `list -a` every ~2s | Same `list -a` rows - the selected one is suffixed with `(selected)`, and its `<rssi>` is what drives the GO screen |
+| WiFi discovery | `scanall`, then `list -a` + `list -c` every ~2s | `[<idx>][CH:<ch>] <essid> <rssi>` per AP; `[<idx>] <essid> <rssi>:` group header + two-space-indented `[<idx>] <mac>` per station under it |
+| WiFi tracking | `channel -s <n>` (the AP's real channel) then `foxhunt -w <idx>`, then `list -a` every ~2s | Same `list -a` rows, matched back by list index (not Marauder's own `(selected)` marker - see below) |
 | Stop | `stopscan` | - |
 
-Two real limitations fall out of this that are worth knowing about:
+A few real limitations fall out of this that are worth knowing about:
 
 - **No BSSID over serial.** Marauder's live AP list only exposes SSID +
   RSSI + channel, never the BSSID (there's a fuller `info -a <idx>` dump
   that does include it, but only on-demand, not live). So WiFi "devices"
   in this app are identified by SSID + Marauder's own list index, not by
   MAC.
-- **Channel restriction is a hint, not a hard rule.** Marauder's `scanall`
-  background loop re-hops channels on its own regardless of `channel -s`,
-  so picking a specific WiFi channel in the app only biases which channel
-  scanning *starts* on.
-- **Fox Hunt's own live number is screen-only.** Marauder's `foxhunt`
-  command drives its own display, not serial - `WiFiScan::runFoxHunt()` is
-  wrapped entirely in `#ifdef HAS_SCREEN`. We still use `foxhunt -w` to
-  get Marauder to lock onto the target AP's channel and keep its RSSI
-  fresh in the background, we just read that RSSI back out ourselves via
-  `list -a` instead of relying on Marauder's screen.
+- **No per-station RSSI at all.** `list -c` only ever prints a station's
+  MAC, never a signal strength - that's a hard protocol limit on
+  Marauder's side, not a parsing gap here. Tracking a client tracks its
+  parent AP as a proxy instead.
+- **Channel restriction is a hint for discovery, a hard lock for
+  tracking.** Marauder's `scanall` background loop re-hops channels on its
+  own regardless of `channel -s`, so picking a specific WiFi channel for
+  discovery only biases which channel scanning *starts* on. Tracking is
+  different: the app sends `channel -s <n>` itself right before
+  `foxhunt -w`, using the AP's actual discovered channel, and that lock
+  does hold.
+- **Fox Hunt's own channel-lock and `(selected)` marker are unreliable
+  over serial.** Marauder's `foxhunt` command drives its own display, not
+  serial - `WiFiScan::runFoxHunt()`'s channel-lock logic is wrapped
+  entirely in `#ifdef HAS_SCREEN`, so it may be a no-op on a headless
+  board (hence locking the channel ourselves above). The `(selected)` text
+  suffix `list -a` is supposed to add to the tracked row also isn't
+  reliably observed in practice, so the app matches the tracked AP by its
+  list index instead of that marker - the index is stable and doesn't
+  depend on selection state.
 
 Polling is throttled to once every ~2 seconds (see
 [`src/helpers/signal_source.c`](../src/helpers/signal_source.c)) - faster

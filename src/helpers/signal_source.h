@@ -3,6 +3,7 @@
 #include <furi.h>
 #include "wireless_type.h"
 #include "esp32_uart.h"
+#include "nfc_scan.h"
 
 // Unifies all six radio types behind one poll()-style interface so the Go
 // scene/view doesn't need to know which one is active.
@@ -10,13 +11,14 @@ typedef struct SignalSource SignalSource;
 
 typedef struct {
     WirelessType type;
-    char target_selector[8]; // WiFi only: Marauder `list -a` index
-    char target_name[33]; // WiFi only: SSID
-    // WiFi: best-effort hint. Bluetooth: a real, hard channel restriction
-    // (37/38/39, see helpers/ble_scan.h). <= 0 means "All" for both.
+    char target_selector[8]; // WiFi only: Marauder `list -a` index of the AP to track
+    char target_name[33]; // WiFi SSID (shown on the GO screen)
+    // WiFi: the AP's actual channel - a hard lock (see esp32_uart_wifi_track_ap_start()).
+    // Bluetooth: 37/38/39, or 0 to hop all three (see helpers/ble_scan.h).
     int channel;
     uint32_t frequency; // SubGHz Hz: 0 means "All"
     IrMode ir_mode; // Infrared only
+    NfcScanMode nfc_mode; // NFC only
 } SignalSourceConfig;
 
 typedef struct {

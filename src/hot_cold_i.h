@@ -8,21 +8,36 @@
 #include <gui/modules/variable_item_list.h>
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
+#include <storage/storage.h>
 
 #include "helpers/wireless_type.h"
 #include "helpers/esp32_uart.h"
 #include "helpers/signal_source.h"
+#include "helpers/applog.h"
+#include "helpers/mac_vendor.h"
+#include "helpers/nfc_scan.h"
 #include "scenes/hot_cold_scene.h"
 #include "views/go_view.h"
 
 #define HOT_COLD_MAX_DEVICES 40
 
-// WiFi only - Bluetooth's native RSSI meter can't identify individual
-// devices, so there's no picker for it (see wireless_type_has_device_target).
+// Populated by the DeviceScan scene - WiFi only, Bluetooth has no device
+// picker (its raw-RX reading can't identify a specific device, only "how
+// much energy is on this channel" - see helpers/ble_scan.c):
+//
+//   AP (is_client == false): `selector` is Marauder's `list -a` index, as
+//     text - pass straight to `foxhunt -w`. `name` is the SSID, may be
+//     empty for a hidden network.
+//   Client (is_client == true): `mac` is the station's real MAC
+//     (Marauder's `list -c` exposes this, unlike `list -a`'s APs). `name`
+//     holds its parent AP's SSID instead, for display/channel lookup.
 typedef struct {
-    char selector[8]; // Marauder's `list -a` index, as text - pass straight to `foxhunt -w`
-    char name[33]; // SSID, may be empty for a hidden network
-    char display_name[40]; // what's shown in the picker: name, or "(hidden network)"
+    bool is_client;
+    char selector[8]; // AP only
+    char name[33];
+    char mac[18];
+    uint8_t channel; // resolved channel to lock onto when tracking this entry
+    char display_name[160]; // what's shown in the picker
     int8_t rssi;
 } HotColdDeviceEntry;
 
@@ -69,23 +84,33 @@ typedef struct HotColdApp {
     VariableItemList* variable_item_list;
     GoView* go_view;
 
+    Storage* storage;
     NotificationApp* notifications;
 
     Esp32Uart* esp32;
     SignalSource* signal_source;
+    MacVendorDb* mac_vendor_db;
 
     // ---------- configuration, set across the TypeSelect/Configure/DeviceScan scenes ----------
     WirelessType wireless_type;
 
-    char target_selector[8]; // WiFi only: Marauder `list -a` index
-    char target_name[33]; // WiFi only: SSID
+    bool target_is_client; // WiFi only: selected entry was a client, not an AP
+    char target_selector[8]; // WiFi AP only: Marauder `list -a` index
+    char target_mac[18]; // WiFi client's real MAC (display only)
+    char target_name[33]; // WiFi SSID (AP's own, or a client's parent AP)
+    uint8_t target_channel; // WiFi only: resolved channel to lock onto for tracking
     bool target_selected;
 
-    // WiFi: best-effort hint (see helpers/esp32_uart.h). Bluetooth: a real,
-    // hard channel restriction (see helpers/ble_scan.h). <= 0 means "All".
+    // WiFi: best-effort discovery hint (see helpers/esp32_uart.h) -
+    // tracking always uses target_channel instead, which is a hard lock.
+    // <= 0 means "All". Bluetooth: which of the 3 BLE advertising
+    // channels (37/38/39) to listen on - a real, hard restriction here,
+    // since the Flipper's own radio can only listen on one at a time (see
+    // helpers/ble_scan.c). <= 0 means hop all three.
     int channel;
     uint32_t frequency; // SubGHz, Hz. 0 means "All".
     IrMode ir_mode;
+    NfcScanMode nfc_mode;
 
     size_t min_signal_index;
     bool sound_enabled; // GO screen only beeps when this is on AND you're really close

@@ -30,6 +30,12 @@ FAP_SRC = Path.home() / ".ufbt" / "build" / f"{APPID}.fap"
 
 FAP_DEST_REL = Path("apps") / "GPIO" / "hot_cold.fap"
 
+# helpers/mac_vendor.c reads this straight off the SD card via
+# APP_DATA_PATH - it's ~1.6MB, way too big to bundle into the .fap itself
+# (and pointless to: apps_data is exactly what it's for).
+VENDOR_CSV_SRC = Path(__file__).resolve().parent.parent / "vendor_db" / "oui_vendors.csv"
+VENDOR_CSV_DEST_REL = Path("apps_data") / "hot_cold" / "oui_vendors.csv"
+
 
 def check_sources():
     if not FAP_SRC.exists():
@@ -45,8 +51,20 @@ def install_via_drive(sd_path: Path):
     fap_dest = sd_path / FAP_DEST_REL
     fap_dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(FAP_SRC, fap_dest)
-
     print(f"Copied {FAP_SRC.name} -> {fap_dest}")
+
+    if VENDOR_CSV_SRC.exists():
+        vendor_dest = sd_path / VENDOR_CSV_DEST_REL
+        vendor_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(VENDOR_CSV_SRC, vendor_dest)
+        print(f"Copied {VENDOR_CSV_SRC.name} -> {vendor_dest}")
+    else:
+        print(
+            f"warning: {VENDOR_CSV_SRC} not found - MAC vendor lookups will always miss "
+            "until it's copied to the SD card manually.",
+            file=sys.stderr,
+        )
+
     print("Done. Eject/reinsert the SD card in the Flipper if it was hot-swapped.")
 
 
@@ -99,6 +117,20 @@ def install_via_serial(port: str):
         sys.exit(1)
 
     print(f"Sent {FAP_SRC.name} -> {fap_dest}")
+
+    if VENDOR_CSV_SRC.exists():
+        vendor_dest = "/ext/" + str(VENDOR_CSV_DEST_REL).replace("\\", "/")
+        print(f"Sending {VENDOR_CSV_SRC.name} (~1.6MB, may take a while over serial)...")
+        try:
+            flipper.storage.mkdir(str(Path(vendor_dest).parent).replace("\\", "/"))
+            flipper.storage.send_file(str(VENDOR_CSV_SRC), vendor_dest)
+            print(f"Sent {VENDOR_CSV_SRC.name} -> {vendor_dest}")
+        except Exception as exc:
+            print(
+                f"warning: sending the vendor CSV over serial failed ({exc}) - MAC vendor "
+                "lookups will miss until it's copied over some other way.",
+                file=sys.stderr,
+            )
 
 
 def main():

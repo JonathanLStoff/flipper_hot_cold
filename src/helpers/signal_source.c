@@ -4,13 +4,14 @@
 #include "rfid_scan.h"
 #include "nfc_scan.h"
 #include "ble_scan.h"
+#include "applog.h"
 #include <stdlib.h>
 #include <string.h>
 
 // WiFi is driven through the ESP32 over UART - hammering it every ~100ms
 // (the Go screen's tick rate) floods Marauder's serial command parser and
-// the RSSI stops updating. The outgoing `list -a` polls and the value we
-// actually display are throttled to this interval instead.
+// the RSSI stops updating, so the outgoing `list -a` polls and the value
+// actually displayed are throttled to this interval instead.
 #define ESP32_REPORT_INTERVAL_MS 2000
 
 struct SignalSource {
@@ -39,7 +40,8 @@ struct SignalSource {
 };
 
 // esp32_uart already filters to only our current tracking target (by
-// Marauder list index) before this ever fires - see esp32_uart_wifi_track_start().
+// Marauder list index) before this ever fires - see
+// esp32_uart_wifi_track_ap_start().
 static void signal_source_on_rssi(int8_t rssi, void* context) {
     SignalSource* source = context;
     source->esp32_last_rssi = rssi;
@@ -48,7 +50,7 @@ static void signal_source_on_rssi(int8_t rssi, void* context) {
 
 // Returns true (and resets the interval) at most once every
 // ESP32_REPORT_INTERVAL_MS - used to throttle both the outgoing WiFi
-// `list -a` polls and how often the displayed value updates.
+// `list -a` polls and how often the displayed WiFi value updates.
 static bool esp32_report_due(SignalSource* source) {
     uint32_t now = furi_get_tick();
     if(source->esp32_last_report_tick != 0) {
@@ -73,6 +75,14 @@ void signal_source_free(SignalSource* source) {
 }
 
 void signal_source_start(SignalSource* source, const SignalSourceConfig* config) {
+    applog(
+        "signal_source_start: type=%d selector=%s name=%s channel=%d freq=%lu",
+        config->type,
+        config->target_selector,
+        config->target_name,
+        config->channel,
+        (unsigned long)config->frequency);
+
     source->config = *config;
     source->esp32_has_reading = false;
     source->esp32_has_reported_reading = false;
@@ -82,7 +92,8 @@ void signal_source_start(SignalSource* source, const SignalSourceConfig* config)
     switch(config->type) {
     case WirelessTypeWifi:
         esp32_uart_set_rssi_callback(source->esp32, signal_source_on_rssi, source);
-        esp32_uart_wifi_track_start(source->esp32, config->target_selector, config->channel);
+        esp32_uart_wifi_track_ap_start(
+            source->esp32, config->target_selector, config->target_name, (uint8_t)config->channel);
         break;
     case WirelessTypeBluetooth:
         source->ble = ble_scan_alloc();
@@ -102,7 +113,7 @@ void signal_source_start(SignalSource* source, const SignalSourceConfig* config)
         break;
     case WirelessTypeNfc:
         source->nfc = nfc_scan_alloc();
-        nfc_scan_start(source->nfc);
+        nfc_scan_start(source->nfc, config->nfc_mode);
         break;
     default:
         break;
@@ -111,6 +122,7 @@ void signal_source_start(SignalSource* source, const SignalSourceConfig* config)
 
 void signal_source_stop(SignalSource* source) {
     if(!source->running) return;
+    applog("signal_source_stop: type=%d", source->config.type);
     source->running = false;
 
     switch(source->config.type) {
@@ -159,14 +171,18 @@ SignalReading signal_source_poll(SignalSource* source) {
     switch(source->config.type) {
     case WirelessTypeWifi:
         // Marauder's `foxhunt` only drives its own screen, not serial, so
-        // we have to actively re-request `list -a` and read the selected
-        // row back out of it - see esp32_uart_wifi_track_poll(). Throttled
-        // to ESP32_REPORT_INTERVAL_MS so we're not flooding the UART link
-        // on every ~100ms Go-screen tick.
+        // we have to actively re-request `list -a` and read the AP's row
+        // back out of it - see esp32_uart_wifi_track_poll(). Throttled to
+        // ESP32_REPORT_INTERVAL_MS so we're not flooding the UART link on
+        // every ~100ms Go-screen tick.
         if(esp32_report_due(source)) {
             esp32_uart_wifi_track_poll(source->esp32);
             source->esp32_reported_rssi = source->esp32_last_rssi;
             source->esp32_has_reported_reading = source->esp32_has_reading;
+            applog(
+                "signal_source_poll(wifi): has_reading=%d rssi=%d",
+                source->esp32_has_reported_reading,
+                source->esp32_reported_rssi);
         }
         reading.is_dbm = true;
         reading.valid = source->esp32_has_reported_reading;
@@ -179,15 +195,12 @@ SignalReading signal_source_poll(SignalSource* source) {
         break;
 
     case WirelessTypeBluetooth: {
-        // Native radio, cheap to read every tick - no throttling needed,
-        // unlike WiFi's UART round-trip. Undecoded channel activity, not a
-        // specific device - see helpers/ble_scan.h.
         float rssi = ble_scan_poll_rssi(source->ble);
         reading.is_dbm = true;
-        reading.valid = true;
+        reading.valid = ble_scan_is_supported();
         reading.value = (int32_t)rssi;
-        uint8_t ch = ble_scan_current_channel(source->ble);
-        snprintf(reading.label, sizeof(reading.label), "BLE ch %d", ch);
+        uint8_t channel = ble_scan_current_channel(source->ble);
+        snprintf(reading.label, sizeof(reading.label), "adv channel %u", channel);
         break;
     }
 
@@ -228,7 +241,11 @@ SignalReading signal_source_poll(SignalSource* source) {
         reading.is_dbm = false;
         reading.valid = true;
         reading.value = nfc_scan_poll_score(source->nfc);
-        snprintf(reading.label, sizeof(reading.label), "13.56MHz field");
+        snprintf(
+            reading.label,
+            sizeof(reading.label),
+            "%s",
+            source->config.nfc_mode == NfcScanModeCard ? "waiting for a reader" : "13.56MHz field");
         break;
 
     default:

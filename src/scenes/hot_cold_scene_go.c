@@ -1,4 +1,5 @@
 #include "../hot_cold_i.h"
+#include "../helpers/ble_scan.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +19,7 @@ static bool go_speaker_acquired = false;
 static uint32_t go_led_tick_counter = 0;
 static SignalSourceConfig go_config;
 static uint32_t go_stuck_since_tick;
+static bool go_link_ok = true;
 
 static int32_t go_percent_from_reading(const SignalReading* reading) {
     if(!reading->valid) return 0;
@@ -66,6 +68,12 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
     HotColdApp* app = context;
     if(event.type != SceneManagerEventTypeCustom) return false;
     if(event.event != HotColdCustomEventGoTick) return false;
+    // The GO view model was already set to the link-error screen once in
+    // on_enter - don't poll a signal source that was never started (it'd
+    // just read back whatever the *previous* session's config left behind,
+    // e.g. Bluetooth silently showing a stale WiFi reading) and don't
+    // overwrite that error screen every tick.
+    if(!go_link_ok) return true;
 
     SignalReading reading = signal_source_poll(app->signal_source);
     int32_t percent = go_percent_from_reading(&reading);
@@ -81,6 +89,7 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         } else {
             uint32_t elapsed_ms = (now - go_stuck_since_tick) * 1000 / furi_kernel_get_tick_frequency();
             if(elapsed_ms >= GO_STUCK_RETRY_MS) {
+                applog("go: stuck for %lums with no reading, re-issuing tracking", (unsigned long)elapsed_ms);
                 signal_source_stop(app->signal_source);
                 signal_source_start(app->signal_source, &go_config);
                 go_stuck_since_tick = now;
@@ -104,10 +113,31 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
     strlcpy(model.type_name, wireless_type_names_short[app->wireless_type], sizeof(model.type_name));
 
     if(app->wireless_type == WirelessTypeWifi) {
+        // What's actually being tracked, not the channel - a client is
+        // tracked by its own MAC (via its parent AP as a proxy - see
+        // esp32_uart_wifi_track_ap_start()), an AP by its SSID.
+        if(app->target_is_client) {
+            snprintf(model.config_summary, sizeof(model.config_summary), "%s", app->target_mac);
+        } else {
+            snprintf(
+                model.config_summary,
+                sizeof(model.config_summary),
+                "%s",
+                app->target_name[0] != '\0' ? app->target_name : "(hidden network)");
+        }
+        // The AP's actual (locked) channel, not the discovery hint - see
+        // esp32_uart_wifi_track_ap_start(). Tucked into the corner instead
+        // of the header now that the header shows the tracked device.
+        if(app->target_channel > 0) {
+            snprintf(model.corner_text, sizeof(model.corner_text), "Ch %u", app->target_channel);
+        } else {
+            snprintf(model.corner_text, sizeof(model.corner_text), "Ch ?");
+        }
+    } else if(app->wireless_type == WirelessTypeBluetooth) {
         if(app->channel > 0) {
             snprintf(model.config_summary, sizeof(model.config_summary), "Ch %d", app->channel);
         } else {
-            snprintf(model.config_summary, sizeof(model.config_summary), "All ch");
+            snprintf(model.config_summary, sizeof(model.config_summary), "Hop 37/38/39");
         }
     } else if(app->wireless_type == WirelessTypeSubGhz) {
         snprintf(model.config_summary, sizeof(model.config_summary), "%s", reading.label);
@@ -117,8 +147,13 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
             sizeof(model.config_summary),
             "%s",
             app->ir_mode == IrModeData ? "Data" : "All");
+    } else if(app->wireless_type == WirelessTypeNfc) {
+        snprintf(
+            model.config_summary,
+            sizeof(model.config_summary),
+            "%s",
+            app->nfc_mode == NfcScanModeReader ? "Reader" : "Card");
     }
-    strlcpy(model.target_line, reading.label, sizeof(model.target_line));
 
     go_view_set_model(app->go_view, &model);
     go_apply_feedback(app, percent, reading.valid);
@@ -129,17 +164,38 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
 void hot_cold_scene_go_on_enter(void* context) {
     HotColdApp* app = context;
 
+    applog(
+        "go_on_enter: type=%d target_selector=%s target_name=%s target_channel=%u "
+        "target_is_client=%d",
+        app->wireless_type,
+        app->target_selector,
+        app->target_name,
+        app->target_channel,
+        app->target_is_client);
+
     go_led_tick_counter = 0;
     go_speaker_acquired = furi_hal_speaker_acquire(1000);
 
     bool link_ok = true;
+    const char* link_error_title = "";
+    const char* link_error_detail = "";
     if(wireless_type_needs_esp32(app->wireless_type)) {
         link_ok = esp32_uart_ping(app->esp32, 500);
+        applog("go_on_enter: esp32_uart_ping -> %d", link_ok);
+    } else if(app->wireless_type == WirelessTypeBluetooth && !ble_scan_is_supported()) {
+        link_ok = false;
+        link_error_title = "BLE scan unsupported";
+        link_error_detail = "Needs Full BLE radio stack";
+        applog("go_on_enter: ble_scan_is_supported -> false");
     }
+
+    go_link_ok = link_ok;
 
     if(!link_ok) {
         GoViewModel model = {0};
         model.link_ok = false;
+        strlcpy(model.link_error_title, link_error_title, sizeof(model.link_error_title));
+        strlcpy(model.link_error_detail, link_error_detail, sizeof(model.link_error_detail));
         strlcpy(model.type_name, wireless_type_names_short[app->wireless_type], sizeof(model.type_name));
         go_view_set_model(app->go_view, &model);
     } else {
@@ -147,9 +203,13 @@ void hot_cold_scene_go_on_enter(void* context) {
         go_config.type = app->wireless_type;
         strlcpy(go_config.target_selector, app->target_selector, sizeof(go_config.target_selector));
         strlcpy(go_config.target_name, app->target_name, sizeof(go_config.target_name));
-        go_config.channel = app->channel;
+        // WiFi tracking always uses the resolved AP channel (a hard lock -
+        // see esp32_uart_wifi_track_ap_start()), not the discovery hint.
+        go_config.channel =
+            (app->wireless_type == WirelessTypeWifi) ? (int)app->target_channel : app->channel;
         go_config.frequency = app->frequency;
         go_config.ir_mode = app->ir_mode;
+        go_config.nfc_mode = app->nfc_mode;
         signal_source_start(app->signal_source, &go_config);
         go_stuck_since_tick = furi_get_tick();
     }
@@ -163,6 +223,7 @@ void hot_cold_scene_go_on_enter(void* context) {
 void hot_cold_scene_go_on_exit(void* context) {
     HotColdApp* app = context;
 
+    applog("go_on_exit");
     furi_timer_stop(go_timer);
     furi_timer_free(go_timer);
     go_timer = NULL;

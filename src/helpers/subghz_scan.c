@@ -1,4 +1,5 @@
 #include "subghz_scan.h"
+#include "applog.h"
 #include <furi_hal_subghz.h>
 #include <lib/subghz/devices/cc1101_configs.h>
 #include <stdlib.h>
@@ -67,6 +68,7 @@ static void subghz_scan_tune(SubghzScan* scan, uint32_t frequency_hz) {
 }
 
 void subghz_scan_start(SubghzScan* scan, uint32_t frequency_hz) {
+    applog("subghz_scan_start: frequency_hz=%lu", (unsigned long)frequency_hz);
     furi_hal_subghz_reset();
     furi_hal_subghz_idle();
     furi_hal_subghz_load_custom_preset(subghz_device_cc1101_preset_ook_650khz_async_regs);
@@ -81,6 +83,7 @@ void subghz_scan_start(SubghzScan* scan, uint32_t frequency_hz) {
 
 void subghz_scan_stop(SubghzScan* scan) {
     if(!scan->running) return;
+    applog("subghz_scan_stop");
     furi_hal_subghz_idle();
     furi_hal_subghz_sleep();
     scan->running = false;

@@ -16,11 +16,18 @@ typedef struct {
     int32_t value;
     int32_t percent; // 0-100 "closeness" used for the bar + big number color/word
     bool below_threshold; // reading exists but hasn't met the configured minimum
-    bool link_ok; // false if WiFi/Bluetooth and the ESP32 board isn't responding
+    bool link_ok; // false if the radio needed for this type isn't usable - see link_error_*
+    // Shown full-screen instead of a reading when link_ok is false. Left
+    // empty, go_view falls back to a generic "no link" message.
+    char link_error_title[24];
+    char link_error_detail[32];
 
     char type_name[16]; // "WiFi", "Bluetooth", "Sub-GHz", "Infrared", "RFID", "NFC"
-    char config_summary[48]; // "Ch 6", "433.920 MHz", ..., or a copy of SignalReading.label
-    char target_line[40]; // device name/mac, or the signal_source label
+    // Main header text (right after type_name): what's being tracked -
+    // the target device's name/mac for WiFi, "433.920 MHz" for Sub-GHz,
+    // "Data"/"All" for Infrared, or a copy of SignalReading.label.
+    char config_summary[48];
+    char corner_text[8]; // small top-right label, e.g. "Ch 6" - left empty for most types, not enough room for much
 } GoViewModel;
 
 GoView* go_view_alloc(void);

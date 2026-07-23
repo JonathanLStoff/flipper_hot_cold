@@ -29,8 +29,11 @@ bool hot_cold_scene_type_select_on_event(void* context, SceneManagerEvent event)
         // Switching type invalidates whatever device/channel/frequency was
         // picked for the previous type.
         app->target_selector[0] = '\0';
+        app->target_mac[0] = '\0';
         app->target_name[0] = '\0';
         app->target_selected = false;
+        app->target_is_client = false;
+        app->target_channel = 0;
         app->channel = 0;
         app->frequency = 0;
         app->ir_mode = IrModeAll;

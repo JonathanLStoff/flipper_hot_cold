@@ -24,26 +24,54 @@ running the **stock, unmodified
 [ESP32Marauder](https://github.com/justcallmekoko/ESP32Marauder) firmware**
 - there's no companion sketch of ours to flash. The Flipper drives it
 entirely through Marauder's own serial CLI (`scanall`, `list -a`,
-`foxhunt -w`, `stopscan`...) - see
+`list -c`, `foxhunt -w`, `stopscan`...) - see
 [`src/helpers/esp32_uart.c`](src/helpers/esp32_uart.c) for the client and
 [`esp32_firmware/README.md`](esp32_firmware/README.md) for exactly which
 commands are used and why, including a couple of real limitations that
-fall out of Marauder's own CLI (no BSSID over serial, so no MAC/vendor
-lookup for WiFi; channel selection is a hint, not a hard restriction).
+fall out of Marauder's own CLI:
 
-Bluetooth does **not** go through the ESP32: stock Flipper firmware has no
-public BLE central/scan API (only peripheral/advertising, for pairing with
-a phone), so there was nothing for Marauder's `blescan` to plug into on
-the Flipper side. Instead, [`src/helpers/ble_scan.c`](src/helpers/ble_scan.c)
-uses the Flipper's own radio in raw RX test mode
-(`furi_hal_bt_start_rx`/`furi_hal_bt_get_rssi`, the same primitive used
-for RF certification) to read undecoded BLE channel activity - like the
-Sub-GHz mode, it tells you "how much signal is on this channel", not which
-specific device it's from, so **Bluetooth has no device picker**.
+- **No BSSID over serial for access points**, so no MAC/vendor lookup for
+  them - APs are identified by SSID + Marauder's own list index instead.
+- **Stations (clients) never get an RSSI from Marauder at all** - `list -c`
+  only ever prints a MAC, no signal strength, for any station. That's a
+  hard protocol limit, not a gap on our side. So WiFi discovery shows both
+  access points *and* clients (their real MAC, and which AP they're
+  talking to), but selecting a client for the GO screen tracks its parent
+  access point as a proxy instead - there's nothing else to track it with.
+- **Channel locking is a real lock for tracking, not just a hint.** The
+  app sends `channel -s <n>` itself before `foxhunt -w`, using the AP's
+  actual discovered channel - it doesn't rely on Marauder's own fox-hunt
+  channel lock, since that logic
+  (`WiFiScan::runFoxHunt()`) only runs inside `#ifdef HAS_SCREEN` code on
+  the ESP32 side and may be a no-op on headless board builds. It also
+  doesn't trust Marauder's own `(selected)` marker in `list -a` to find
+  the tracked AP's row back - some boards never seem to actually set it -
+  so the tracked AP is matched by list index instead, which only depends
+  on Marauder's sniffer still updating that row's RSSI.
+
+Bluetooth does **not** go through the ESP32 - most Marauder boards are
+built on an ESP32-S2, which is WiFi-only silicon with no Bluetooth radio
+at all, so there's no `blescan` to drive there. Instead,
+[`src/helpers/ble_scan.c`](src/helpers/ble_scan.c) uses the Flipper's own
+radio in raw RX test mode (`furi_hal_bt_start_rx`/`furi_hal_bt_get_rssi`,
+the same primitive used for RF certification) to read undecoded BLE
+channel activity - like the Sub-GHz mode, it tells you "how much signal is
+on this channel", not which specific device it's from, so **Bluetooth has
+no device picker**. This only works at all if the Flipper's BLE radio
+coprocessor has the **Full** stack loaded
+(`furi_hal_bt_is_testing_supported()`), since the **Light** stack most
+Flippers ship with by default doesn't implement the HCI test commands
+this needs; the app checks for this up front and says so plainly on the
+GO screen rather than just sitting at a blank reading. Getting a real
+BLE *scan* (attributing a reading to one specific
+device) would need raw HCI access to the radio coprocessor, which stock
+Flipper firmware doesn't expose to external apps at all - see the comment
+at the top of `ble_scan.c` for what was actually checked before landing on
+this raw-RX approach as the ceiling of what's reachable here.
 
 | Type | Radio used | Extra hardware |
 | --- | --- | --- |
-| WiFi | ESP32 Marauder's `scanall`/`list -a`/`foxhunt -w` | **ESP32 Marauder board, stock firmware** |
+| WiFi | ESP32 Marauder's `scanall`/`list -a`/`list -c`/`foxhunt -w` | **ESP32 Marauder board, stock firmware** |
 | Bluetooth | Flipper's built-in radio, raw RX + RSSI (undecoded channel activity) | - |
 | Sub-GHz | Flipper's built-in CC1101 | - |
 | Infrared | Flipper's built-in IR receiver | - |
@@ -54,8 +82,11 @@ specific device it's from, so **Bluetooth has no device picker**.
 
 1. **Type** - WiFi, Bluetooth, Sub-GHz, Infrared, RFID, or NFC.
 2. **Configure** (rows shown depend on the type you picked):
-   - **Device** *(WiFi only)* - opens a live scan list of nearby SSIDs (or
-     "(hidden network)"). Bluetooth has no device picker - see above.
+   - **Device** *(WiFi only)* - opens a live scan list mixing both access
+     points (`[AP] SSID`, or "(hidden network)") and clients
+     (`[STA] MAC -> SSID`, i.e. which network that device is talking to).
+     Picking a client tracks its parent AP as a proxy - see the limitation
+     above. Bluetooth has no device picker at all - see above.
    - **Channel** *(WiFi and Bluetooth)* - WiFi: a specific channel (1-14)
      or **All** to hop, best-effort (Marauder's own scan loop re-hops
      regardless). Bluetooth: one of the 3 BLE advertising channels
@@ -84,6 +115,27 @@ specific device it's from, so **Bluetooth has no device picker**.
    Bluetooth, updates every tick since it's all native radio reads. Press
    **Back** to stop and return to the config screen.
 
+## Debugging
+
+The app writes a running debug log to
+`/ext/apps_data/hot_cold/hot_cold.log` on the SD card -
+[`src/helpers/applog.c`](src/helpers/applog.c) opens the file, writes one
+line, and closes it again on every single call (slower than keeping a
+handle open, but it means a crash a moment later doesn't lose whatever was
+already logged - the point of the file is diagnosing crashes and stuck
+states, so that trade-off is worth it). It's separate from the
+system-wide `FURI_LOG_*` stream, which needs a serial terminal to capture;
+this one you can just pull off the SD card.
+
+It's truncated fresh on every app launch, and currently covers: every
+command sent to/received from the ESP32, WiFi discovery/tracking
+decisions (including the stuck-retry logic and each raw `list -a` row as
+it's matched against the tracked AP), Bluetooth's raw RSSI reads for the
+first few ticks after each start, and every single call in and out of the
+NFC helper (the most crash-prone one) with its return value. If you hit a
+bug, reproduce it, then pull that file and it should make the cause
+obvious - or at least narrow it down to one specific call.
+
 ## Repository layout
 
 ```text
@@ -102,6 +154,7 @@ src/                              Flipper app source (C)
     rfid_scan.c/.h                 Native 125kHz RFID presence detector
     nfc_scan.c/.h                  Native NFC presence detector
     signal_source.c/.h             Unifies all 6 into one poll() interface
+    applog.c/.h                    Crash-resilient debug log written to the SD card - see "Debugging" below
 icons/hot_cold_10px.png           App list icon
 esp32_firmware/README.md          Wiring + which Marauder CLI commands are used (no code - stock firmware)
 scripts/install_to_sd.py          Copies the built .fap onto the Flipper
@@ -110,12 +163,12 @@ Makefile                          Wires the above together
 
 `mac-address-vendor-database/`, `tools/build_vendor_db.py`, and
 `vendor_db/` are leftovers from an earlier design that resolved MAC
-addresses to vendor names for a Bluetooth device picker - neither WiFi nor
-Bluetooth can supply a MAC over the current protocols (see "How it works"
-above), so nothing in the app calls into them anymore. Left in place in
-case WiFi vendor lookup gets wired up later (Marauder's `info -a <idx>`
-does return a BSSID, just not in the live discovery list this app polls),
-but safe to delete if you don't need that.
+addresses to vendor names for a device picker - WiFi APs never expose a
+MAC over Marauder's serial protocol at all (see "How it works" above), so
+nothing in the app calls into them anymore. Left in place in case WiFi
+vendor lookup gets wired up later (Marauder's `info -a <idx>` does return
+a BSSID, just not in the live discovery list this app polls), but safe to
+delete if you don't need that.
 
 ## Setup
 
