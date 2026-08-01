@@ -12,13 +12,11 @@
 #define GO_DBM_FAR -100
 #define GO_DBM_CLOSE -30
 #define GO_SOUND_CLOSE_THRESHOLD 85 // only beep once you're "ON TOP OF IT!"
-#define GO_STUCK_RETRY_MS 5000 // re-issue WiFi tracking if we never get a reading
 
 static FuriTimer* go_timer = NULL;
 static bool go_speaker_acquired = false;
 static uint32_t go_led_tick_counter = 0;
 static SignalSourceConfig go_config;
-static uint32_t go_stuck_since_tick;
 static bool go_link_ok = true;
 
 static int32_t go_percent_from_reading(const SignalReading* reading) {
@@ -78,23 +76,18 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
     SignalReading reading = signal_source_poll(app->signal_source);
     int32_t percent = go_percent_from_reading(&reading);
 
-    // WiFi tracking sometimes never gets its first reading (e.g. the
-    // ESP32's serial link hiccups right as `foxhunt -w` goes out) and
-    // otherwise just sits there forever - periodically re-issue tracking
-    // until a reading comes through.
-    if(app->wireless_type == WirelessTypeWifi) {
-        uint32_t now = furi_get_tick();
-        if(reading.valid) {
-            go_stuck_since_tick = now;
-        } else {
-            uint32_t elapsed_ms = (now - go_stuck_since_tick) * 1000 / furi_kernel_get_tick_frequency();
-            if(elapsed_ms >= GO_STUCK_RETRY_MS) {
-                applog("go: stuck for %lums with no reading, re-issuing tracking", (unsigned long)elapsed_ms);
-                signal_source_stop(app->signal_source);
-                signal_source_start(app->signal_source, &go_config);
-                go_stuck_since_tick = now;
-            }
-        }
+    // WiFi tracking can quietly stop updating - `foxhunt -w` never taking
+    // (the ESP32's serial link hiccups right as it goes out), or dying
+    // mid-hunt. Re-issue it whenever the live stream goes silent.
+    //
+    // This used to key off `!reading.valid`, which meant it only ever
+    // helped before the *first* reading: once `list -a` had handed back
+    // its write-once RSSI the reading looked valid forever, so a dead
+    // fox-hunt was never retried and the number on screen simply never
+    // moved again. signal_source_wifi_stream_stalled() asks the question
+    // that actually matters instead.
+    if(signal_source_wifi_stream_stalled(app->signal_source)) {
+        signal_source_wifi_retry_tracking(app->signal_source);
     }
 
     const HotColdSignalPreset* presets = wireless_type_has_dbm_rssi(app->wireless_type)
@@ -211,7 +204,6 @@ void hot_cold_scene_go_on_enter(void* context) {
         go_config.ir_mode = app->ir_mode;
         go_config.nfc_mode = app->nfc_mode;
         signal_source_start(app->signal_source, &go_config);
-        go_stuck_since_tick = furi_get_tick();
     }
 
     view_dispatcher_switch_to_view(app->view_dispatcher, HotColdViewGo);

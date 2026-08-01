@@ -10,7 +10,9 @@ typedef struct NfcScan NfcScan;
 
 typedef enum {
     // "Client": act as a reader, same as the stock NFC app's read screen
-    // - detects a passive tag/card held up to the Flipper.
+    // - detects a passive tag/card held up to the Flipper. Covers every
+    // protocol the firmware supports (ISO14443-3A/3B, ISO15693, FeliCa,
+    // ...), not just one - see the NfcScanner note in nfc_scan.c.
     NfcScanModeReader,
     // "Server": emulate a card so a *reader* can detect the Flipper -
     // e.g. a phone that's actively polling for a card (like when it's

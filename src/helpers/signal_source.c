@@ -8,11 +8,26 @@
 #include <stdlib.h>
 #include <string.h>
 
-// WiFi is driven through the ESP32 over UART - hammering it every ~100ms
-// (the Go screen's tick rate) floods Marauder's serial command parser and
-// the RSSI stops updating, so the outgoing `list -a` polls and the value
-// actually displayed are throttled to this interval instead.
-#define ESP32_REPORT_INTERVAL_MS 2000
+// How often we re-request `list -a` while tracking WiFi. The Go screen
+// ticks at ~100ms, but that's far too fast to be asking an ESP32 for a
+// full AP dump over a 115200 UART - the replies pile up faster than the
+// worker drains them and the reading stops moving. One request per second
+// is the sweet spot: fast enough that the dBm tracks you walking around,
+// slow enough that Marauder's command parser keeps up.
+#define ESP32_TRACK_POLL_INTERVAL_MS 1000
+
+// Nothing at all back from the board for this long means whatever's on
+// screen is meaningless - fall back to "--" rather than leaving a frozen
+// number that still looks live.
+#define ESP32_READING_TIMEOUT_MS 5000
+
+// Marauder's live fox-hunt push is the only thing that makes an AP's RSSI
+// actually move (see the big comment in esp32_uart.h). If we go this long
+// without one, `foxhunt -w` never took - or has since died - and tracking
+// needs re-issuing. Kept comfortably longer than a beacon interval (~100ms
+// typical, and the board only prints on a >1dBm change) so a target that's
+// merely sitting still doesn't trigger a pointless restart.
+#define ESP32_LIVE_SILENCE_MS 5000
 
 struct SignalSource {
     Esp32Uart* esp32; // not owned
@@ -21,16 +36,17 @@ struct SignalSource {
 
     // WiFi only. Filled in by the esp32_uart RSSI callback, which runs on
     // the UART worker thread - keep these simple enough that a torn read
-    // is harmless (we just show a stale reading for one tick). Updated
-    // live, as often as the board actually reports something.
+    // is harmless (we just show a stale reading for one tick). Read
+    // straight out by signal_source_poll() on every ~100ms Go tick: the
+    // board pushes live readings whenever it has them, so there's no
+    // reason to make the display wait on our own polling interval.
     volatile int8_t esp32_last_rssi;
     volatile bool esp32_has_reading;
+    volatile uint32_t esp32_last_update_tick; // any source, for staleness
+    volatile uint32_t esp32_last_live_tick; // Esp32RssiSourceLive only; 0 = never
 
-    // The throttled snapshot actually returned by signal_source_poll() -
-    // only refreshed from the fields above once per ESP32_REPORT_INTERVAL_MS.
-    int8_t esp32_reported_rssi;
-    bool esp32_has_reported_reading;
-    uint32_t esp32_last_report_tick;
+    uint32_t esp32_last_poll_tick; // last outgoing `list -a`; 0 = poll now
+    uint32_t esp32_track_started_tick; // when tracking was (re-)issued
 
     BleScan* ble;
     SubghzScan* subghz;
@@ -39,27 +55,32 @@ struct SignalSource {
     NfcScan* nfc;
 };
 
-// esp32_uart already filters to only our current tracking target (by
-// Marauder list index) before this ever fires - see
-// esp32_uart_wifi_track_ap_start().
-static void signal_source_on_rssi(int8_t rssi, void* context) {
-    SignalSource* source = context;
-    source->esp32_last_rssi = rssi;
-    source->esp32_has_reading = true;
+// 64-bit intermediate so a long Go session can't wrap the multiply: at
+// 1kHz ticks, `elapsed * 1000` overflows 32 bits after only ~71 minutes.
+static uint32_t elapsed_ms_since(uint32_t tick) {
+    uint32_t elapsed_ticks = furi_get_tick() - tick;
+    return (uint32_t)(((uint64_t)elapsed_ticks * 1000) / furi_kernel_get_tick_frequency());
 }
 
-// Returns true (and resets the interval) at most once every
-// ESP32_REPORT_INTERVAL_MS - used to throttle both the outgoing WiFi
-// `list -a` polls and how often the displayed WiFi value updates.
-static bool esp32_report_due(SignalSource* source) {
+// esp32_uart already filters to only our current tracking target (by
+// Marauder list index for `list -a` rows, by essid for the live stream)
+// before this ever fires - see esp32_uart_wifi_track_ap_start().
+static void signal_source_on_rssi(int8_t rssi, Esp32RssiSource rssi_source, void* context) {
+    SignalSource* source = context;
     uint32_t now = furi_get_tick();
-    if(source->esp32_last_report_tick != 0) {
-        uint32_t elapsed_ms =
-            (now - source->esp32_last_report_tick) * 1000 / furi_kernel_get_tick_frequency();
-        if(elapsed_ms < ESP32_REPORT_INTERVAL_MS) return false;
+    source->esp32_last_rssi = rssi;
+    // Timestamp before the flag: the Go thread reads the flag first and
+    // only then trusts the tick, so publishing them the other way round
+    // would let it briefly pair "we have a reading" with a stale (0) tick
+    // and judge a perfectly fresh value timed out.
+    source->esp32_last_update_tick = now;
+    source->esp32_has_reading = true;
+    // Only a live push proves the board is still actively watching this AP;
+    // `list -a` will happily keep echoing the same write-once number back
+    // at us forever after fox-hunt has died.
+    if(rssi_source == Esp32RssiSourceLive) {
+        source->esp32_last_live_tick = now ? now : 1; // 0 is the "never" sentinel
     }
-    source->esp32_last_report_tick = now;
-    return true;
 }
 
 SignalSource* signal_source_alloc(Esp32Uart* esp32) {
@@ -85,8 +106,10 @@ void signal_source_start(SignalSource* source, const SignalSourceConfig* config)
 
     source->config = *config;
     source->esp32_has_reading = false;
-    source->esp32_has_reported_reading = false;
-    source->esp32_last_report_tick = 0;
+    source->esp32_last_update_tick = 0;
+    source->esp32_last_live_tick = 0;
+    source->esp32_last_poll_tick = 0; // makes the first `list -a` go out immediately
+    source->esp32_track_started_tick = furi_get_tick();
     source->running = true;
 
     switch(config->type) {
@@ -165,34 +188,103 @@ void signal_source_stop(SignalSource* source) {
     }
 }
 
+bool signal_source_wifi_stream_stalled(SignalSource* source) {
+    if(!source->running || source->config.type != WirelessTypeWifi) return false;
+    // Measure from the last live push, or from when tracking was issued if
+    // there's never been one - the "never started" and "started then died"
+    // cases want the same retry.
+    uint32_t since =
+        source->esp32_last_live_tick ? source->esp32_last_live_tick : source->esp32_track_started_tick;
+    return elapsed_ms_since(since) >= ESP32_LIVE_SILENCE_MS;
+}
+
+void signal_source_wifi_retry_tracking(SignalSource* source) {
+    if(!source->running || source->config.type != WirelessTypeWifi) return;
+
+    Esp32TrackStats stats;
+    esp32_uart_get_track_stats(source->esp32, &stats);
+    applog(
+        "wifi retry: no live fox-hunt push for >=%dms (live=%lu list=%lu) - re-issuing foxhunt -w %s",
+        ESP32_LIVE_SILENCE_MS,
+        (unsigned long)stats.live_rssi_lines,
+        (unsigned long)stats.list_rssi_rows,
+        source->config.target_selector);
+
+    // Re-send the tracking commands only. Deliberately NOT a stop/start:
+    // that would clear esp32_has_reading and blink the screen back to "--"
+    // every few seconds on a board where fox-hunt simply never works,
+    // throwing away a fallback reading that's still better than nothing.
+    source->esp32_track_started_tick = furi_get_tick();
+    esp32_uart_wifi_track_ap_start(
+        source->esp32,
+        source->config.target_selector,
+        source->config.target_name,
+        (uint8_t)source->config.channel);
+}
+
 SignalReading signal_source_poll(SignalSource* source) {
     SignalReading reading = {0};
 
     switch(source->config.type) {
-    case WirelessTypeWifi:
-        // Marauder's `foxhunt` only drives its own screen, not serial, so
-        // we have to actively re-request `list -a` and read the AP's row
-        // back out of it - see esp32_uart_wifi_track_poll(). Throttled to
-        // ESP32_REPORT_INTERVAL_MS so we're not flooding the UART link on
-        // every ~100ms Go-screen tick.
-        if(esp32_report_due(source)) {
+    case WirelessTypeWifi: {
+        // Two independent clocks here, and conflating them is what used to
+        // make the number look frozen:
+        //
+        //  - the *request* clock (this block) - a `list -a` every second,
+        //    because asking the board for a fresh dump is a UART round trip
+        //    and can't run at the Go screen's 100ms tick rate;
+        //  - the *display*, below - not throttled at all, because the board
+        //    also pushes live fox-hunt readings on its own schedule and
+        //    there's no reason to sit on one until our next request is due.
+        //
+        // Previously a single 2s throttle gated both, and worse, it
+        // snapshotted the RSSI in the same breath as sending `list -a` -
+        // i.e. before the reply it had just asked for could possibly have
+        // arrived - so every reading reached the screen a full cycle late.
+        if(source->esp32_last_poll_tick == 0 ||
+           elapsed_ms_since(source->esp32_last_poll_tick) >= ESP32_TRACK_POLL_INTERVAL_MS) {
+            source->esp32_last_poll_tick = furi_get_tick();
             esp32_uart_wifi_track_poll(source->esp32);
-            source->esp32_reported_rssi = source->esp32_last_rssi;
-            source->esp32_has_reported_reading = source->esp32_has_reading;
+
+            // One log line per second, with everything needed to tell the
+            // two failure modes apart: live=0 climbing list>0 means
+            // `foxhunt -w` never took and we're staring at a write-once
+            // number; both at 0 means nothing is coming back at all.
+            Esp32TrackStats stats;
+            esp32_uart_get_track_stats(source->esp32, &stats);
             applog(
-                "signal_source_poll(wifi): has_reading=%d rssi=%d",
-                source->esp32_has_reported_reading,
-                source->esp32_reported_rssi);
+                "wifi poll: rssi=%d has=%d age=%lums live=%lu(%lums ago) list=%lu mismatch=%lu "
+                "unparsed=%lu last=%s",
+                source->esp32_last_rssi,
+                source->esp32_has_reading,
+                (unsigned long)(source->esp32_has_reading ?
+                                    elapsed_ms_since(source->esp32_last_update_tick) :
+                                    0),
+                (unsigned long)stats.live_rssi_lines,
+                (unsigned long)(source->esp32_last_live_tick ?
+                                    elapsed_ms_since(source->esp32_last_live_tick) :
+                                    0),
+                (unsigned long)stats.list_rssi_rows,
+                (unsigned long)stats.essid_mismatches,
+                (unsigned long)stats.unparsed_lines,
+                stats.last_unparsed);
         }
+
+        // Whatever the UART worker last recorded, every tick. A reading
+        // that's gone quiet for ESP32_READING_TIMEOUT_MS stops counting as
+        // valid so the screen shows "--" instead of a stale number.
+        bool fresh = source->esp32_has_reading &&
+                     elapsed_ms_since(source->esp32_last_update_tick) < ESP32_READING_TIMEOUT_MS;
         reading.is_dbm = true;
-        reading.valid = source->esp32_has_reported_reading;
-        reading.value = source->esp32_reported_rssi;
+        reading.valid = fresh;
+        reading.value = source->esp32_last_rssi;
         snprintf(
             reading.label,
             sizeof(reading.label),
             "%s",
             source->config.target_name[0] != '\0' ? source->config.target_name : "(hidden network)");
         break;
+    }
 
     case WirelessTypeBluetooth: {
         float rssi = ble_scan_poll_rssi(source->ble);
@@ -221,7 +313,9 @@ SignalReading signal_source_poll(SignalSource* source) {
 
     case WirelessTypeInfrared:
         reading.is_dbm = false;
-        reading.valid = true;
+        // False only if the IR peripheral was busy at start - a permanent
+        // 0% would look like "nothing nearby" rather than "not listening".
+        reading.valid = infrared_scan_is_running(source->infrared);
         reading.value = infrared_scan_poll_score(source->infrared);
         snprintf(
             reading.label,

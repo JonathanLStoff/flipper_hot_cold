@@ -97,8 +97,15 @@ this raw-RX approach as the ceiling of what's reachable here.
    - **IR Mode** *(Infrared only)* - **Data** (only count fully decoded
      remote-control protocol messages) or **All** (any raw IR pulses at
      all, decoded or not).
-   - *(RFID/NFC have no options here - both are inherently short range and
-     just report whether a tag is currently in range.)*
+   - **NFC Mode** *(NFC only)* - **Reader** (act as a reader and detect a
+     passive tag/card held up to the Flipper - any protocol, ISO14443-3A/3B,
+     ISO15693, FeliCa, ...) or **Card** (emulate a card so an active
+     *reader* notices the Flipper - e.g. a phone sitting in a tap-to-pay
+     UI). These detect genuinely different things and neither one covers
+     the other: two readers pointed at each other don't see one another at
+     all, so a phone will never show up in Reader mode.
+   - *(RFID has no options here - it's inherently short range and just
+     reports whether a tag is currently in range.)*
    - **Min Signal** - a threshold below which the reading is flagged as
      "too far" (dBm for WiFi/Bluetooth/Sub-GHz, a 0-100% closeness score
      for Infrared/RFID/NFC, since those don't have a real signal strength
@@ -110,10 +117,20 @@ this raw-RX approach as the ceiling of what's reachable here.
    or %), a proximity bar, a HOT/COLD word, an LED color tier
    (red/yellow/green), and - if Sound is on - a rising-pitch beep once
    you're in the top tier ("ON TOP OF IT!"), so a near-hit doesn't turn
-   into a constant drone. WiFi readings refresh every ~2 seconds (faster
-   polling floods Marauder's serial link); everything else, including
+   into a constant drone. WiFi re-requests a reading from the ESP32 once a
+   second (faster floods Marauder's serial link) *and* displays anything
+   the board pushes on its own the moment it arrives, so the number moves
+   as fast as Marauder's fox-hunt reports it; everything else, including
    Bluetooth, updates every tick since it's all native radio reads. Press
    **Back** to stop and return to the config screen.
+
+   If Marauder's live fox-hunt stream goes quiet for 5 seconds, the app
+   re-issues `foxhunt -w` by itself - that stream is the only thing that
+   makes an AP's RSSI actually change (see
+   [`esp32_firmware/README.md`](esp32_firmware/README.md)), and it can
+   silently fail to start. After 5 seconds with *no* reading at all from
+   any source the big number drops back to `--` rather than freezing on a
+   stale value.
 
 ## Debugging
 
@@ -128,13 +145,53 @@ system-wide `FURI_LOG_*` stream, which needs a serial terminal to capture;
 this one you can just pull off the SD card.
 
 It's truncated fresh on every app launch, and currently covers: every
-command sent to/received from the ESP32, WiFi discovery/tracking
-decisions (including the stuck-retry logic and each raw `list -a` row as
-it's matched against the tracked AP), Bluetooth's raw RSSI reads for the
-first few ticks after each start, and every single call in and out of the
-NFC helper (the most crash-prone one) with its return value. If you hit a
+command sent to the ESP32, WiFi discovery/tracking decisions (including
+the fox-hunt retry logic), Bluetooth's raw RSSI reads for the first few
+ticks after each start, and every single call in and out of the NFC
+helper (the most crash-prone one) with its return value. If you hit a
 bug, reproduce it, then pull that file and it should make the cause
 obvious - or at least narrow it down to one specific call.
+
+**Note on WiFi tracking specifically.** Individual received lines are
+*not* logged any more. Writing to the SD card takes a file
+open/write/close each time, and doing that per parsed line - on the UART
+worker thread, while bytes are still streaming in at 115200 - was slow
+enough to back up the receive buffer and drop the very lines it was
+trying to capture. The GO screen emits one `wifi poll:` summary line per
+second instead, built from counters kept on the UART side:
+
+```text
+wifi poll: rssi=-62 has=1 age=180ms live=47(180ms ago) list=6 mismatch=0 unparsed=0 last=
+```
+
+- `live` climbing - Marauder's fox-hunt push is working; the number on
+  screen is genuinely live. This is the healthy case.
+- `live=0` but `list` climbing - `foxhunt -w` never took. `list -a` is
+  answering, but an AP's RSSI there is write-once, so the displayed value
+  will never change no matter how often it's polled. The app re-issues
+  `foxhunt -w` every 5s in this state; if it never recovers, suspect the
+  board's Marauder build or the AP index.
+- both `0` - nothing is coming back at all. Check wiring/baud, and that
+  `esp32_uart_ping` logged `OK` at the top of the session.
+- `unparsed` climbing with a `last=` value - lines are arriving in a
+  shape the parser doesn't recognize; `last=` is the most recent one.
+
+**Note on NFC**, for the same reason and then some. The NFC callbacks are
+hard real-time on the Card side - the listener has to answer a reader
+inside the ISO14443-3A frame delay time, and an SD-card write there blows
+straight through that budget, so the reader gives up and the Flipper is
+never seen. Nothing is logged from those callbacks either; the GO screen
+emits one `nfc poll:` line per second instead:
+
+```text
+nfc poll: mode=0 detections=12 age=140ms field_off=0 rescans=11 last_event=0 last_proto=0
+```
+
+`mode` is 0 for Reader and 1 for Card. `detections` climbing means cards
+(Reader) or readers (Card) are being seen. `rescans` is Reader-only and
+counts scanner restarts, which only happen after a detection - so
+`detections=0 rescans=0` with a card physically on the antenna means the
+scan is running but nothing is answering it.
 
 ## Repository layout
 

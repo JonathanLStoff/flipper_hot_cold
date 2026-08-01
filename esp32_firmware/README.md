@@ -52,7 +52,7 @@ a few places), and is implemented in
 | --- | --- | --- |
 | Connectivity check | `channel` | A bare channel number - Marauder always echoes it, even with no args, so it doubles as a side-effect-free ping. |
 | WiFi discovery | `scanall`, then `list -a` + `list -c` every ~2s | `[<idx>][CH:<ch>] <essid> <rssi>` per AP; `[<idx>] <essid> <rssi>:` group header + two-space-indented `[<idx>] <mac>` per station under it |
-| WiFi tracking | `channel -s <n>` (the AP's real channel) then `foxhunt -w <idx>`, then `list -a` every ~2s | Same `list -a` rows, matched back by list index (not Marauder's own `(selected)` marker - see below) |
+| WiFi tracking | `channel -s <n>` (the AP's real channel) then `foxhunt -w <idx>`, then `list -a` every ~1s | Live `<essid> RSSI: <rssi>` pushes matched by SSID (the reading that actually moves), plus the same `list -a` rows matched back by list index (not Marauder's own `(selected)` marker - see below) as a fallback |
 | Stop | `stopscan` | - |
 
 A few real limitations fall out of this that are worth knowing about:
@@ -83,10 +83,30 @@ A few real limitations fall out of this that are worth knowing about:
   list index instead of that marker - the index is stable and doesn't
   depend on selection state.
 
-Polling is throttled to once every ~2 seconds (see
-[`src/helpers/signal_source.c`](../src/helpers/signal_source.c)) - faster
-polling floods Marauder's serial command parser and the RSSI stops
-updating.
+## Polling vs. pushing while tracking
+
+These are two separate things, and conflating them is what made the
+tracked RSSI look frozen for a while:
+
+- **We poll `list -a` once a second** while the GO screen is up (see
+  [`src/helpers/signal_source.c`](../src/helpers/signal_source.c)). Going
+  much faster than this floods Marauder's serial command parser and the
+  RSSI stops updating altogether. Discovery still polls at ~2s, since it
+  sends two commands (`list -a` + `list -c`) per cycle and its output is
+  much bigger.
+- **The board pushes live readings on its own schedule**, whenever
+  fox-hunt sees a beacon that moves the tracked AP's RSSI by more than
+  ±1dBm. These are displayed the instant they arrive - they are *not*
+  held back until our next poll is due, and they're the only readings
+  that genuinely change.
+
+Because `list -a` alone will keep echoing the same write-once number back
+forever if `foxhunt -w` never took, the app tells the two apart and
+re-issues `foxhunt -w` after 5 seconds with no live push. The per-second
+`wifi poll:` line in the SD-card log (see the Debugging section of the
+main [README](../README.md)) reports both counts, which is how you tell
+"fox-hunt isn't running" (`live=0`, `list` climbing) from "the board
+isn't answering at all" (both 0).
 
 ## Verifying it's alive
 

@@ -36,5 +36,22 @@ void signal_source_free(SignalSource* source);
 void signal_source_start(SignalSource* source, const SignalSourceConfig* config);
 void signal_source_stop(SignalSource* source);
 
-// Call this from the Go view's periodic timer (recommended ~100ms).
+// Call this from the Go view's periodic timer (recommended ~100ms). For
+// WiFi this also drives the once-per-second `list -a` re-request; the
+// reading it returns is always the freshest one the board has given us,
+// not a copy taken at the last request.
 SignalReading signal_source_poll(SignalSource* source);
+
+// WiFi only (false for everything else, and while stopped): true once
+// Marauder's live fox-hunt RSSI stream has been silent long enough that
+// tracking clearly isn't running - either it never took, or it died
+// mid-session. Note this is deliberately NOT the same question as
+// `!reading.valid`: `list -a` keeps handing back a write-once RSSI that
+// looks like a perfectly valid reading long after fox-hunt has stopped
+// updating it, so a screen full of "valid" numbers can still be stale.
+bool signal_source_wifi_stream_stalled(SignalSource* source);
+
+// Re-issues `foxhunt -w` for the current target without tearing the
+// session down - call when signal_source_wifi_stream_stalled() goes true.
+// Keeps the last known reading on screen rather than blanking it.
+void signal_source_wifi_retry_tracking(SignalSource* source);

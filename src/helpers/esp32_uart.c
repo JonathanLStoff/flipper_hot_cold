@@ -37,6 +37,7 @@ struct Esp32Uart {
     Esp32Mode mode;
     int track_ap_index; // which `list -a` index we're tracking, while mode == Esp32ModeWifiTrackAp
     char track_ap_essid[33]; // same AP's SSID - matches the live fox-hunt RSSI stream (see parse_foxhunt_rssi_line)
+    Esp32TrackStats track_stats; // written on the worker thread, read by the Go screen
 
     // `list -c` context: which AP group the station lines we're currently
     // parsing belong to - reset at the top of every `list -c` dump by the
@@ -279,20 +280,15 @@ static void esp32_uart_handle_line(Esp32Uart* uart, char* line) {
                 uart->device_cb(&dev, uart->device_cb_context);
             }
         } else if(uart->mode == Esp32ModeWifiTrackAp) {
-            applog(
-                "esp32_uart RX list -a row: idx=%d essid=%s rssi=%d selected=%d (tracking idx=%d)",
-                row.index,
-                row.essid,
-                row.rssi,
-                row.selected,
-                uart->track_ap_index);
             // Match by index directly rather than trusting Marauder's own
             // "(selected)" marker - `foxhunt -w` not managing to flip that
             // flag for whatever reason shouldn't stop us from reading the
             // RSSI it's still updating for that AP regardless of selection
             // state (selection is a display-only concept on Marauder's side).
             if(row.index == uart->track_ap_index) {
-                if(uart->rssi_cb) uart->rssi_cb(row.rssi, uart->rssi_cb_context);
+                uart->track_stats.list_rssi_rows++;
+                if(uart->rssi_cb)
+                    uart->rssi_cb(row.rssi, Esp32RssiSourceListSnapshot, uart->rssi_cb_context);
             }
         }
         return;
@@ -301,28 +297,31 @@ static void esp32_uart_handle_line(Esp32Uart* uart, char* line) {
     if(uart->mode == Esp32ModeWifiTrackAp) {
         char essid[33];
         int8_t rssi;
+        // Everything below is counted rather than logged - see the comment
+        // on Esp32TrackStats in esp32_uart.h for why writing to the SD card
+        // from this thread is a bad idea. signal_source_poll() logs one
+        // summary line per second built from these counters, which answers
+        // the same question ("is the live stream arriving at all?") without
+        // stalling the RX path we're measuring.
         if(parse_foxhunt_rssi_line(line, essid, sizeof(essid), &rssi)) {
             if(strcmp(essid, uart->track_ap_essid) == 0) {
-                applog("esp32_uart RX foxhunt live: essid=%s rssi=%d", essid, rssi);
-                if(uart->rssi_cb) uart->rssi_cb(rssi, uart->rssi_cb_context);
+                uart->track_stats.live_rssi_lines++;
+                if(uart->rssi_cb) uart->rssi_cb(rssi, Esp32RssiSourceLive, uart->rssi_cb_context);
             } else {
                 // Parsed as a live RSSI line, but for a different AP than
-                // the one we're tracking - shouldn't normally happen
-                // (only the `.selected` AP gets this printed), logged in
-                // case the essid we stored doesn't actually match what
-                // Marauder considers this AP's name.
-                applog(
-                    "esp32_uart RX foxhunt live (essid mismatch): got=%s want=%s rssi=%d",
+                // the one we're tracking - shouldn't normally happen (only
+                // the `.selected` AP gets this printed), counted in case
+                // the essid we stored doesn't actually match what Marauder
+                // considers this AP's name.
+                uart->track_stats.essid_mismatches++;
+                strlcpy(
+                    uart->track_stats.last_unparsed,
                     essid,
-                    uart->track_ap_essid,
-                    rssi);
+                    sizeof(uart->track_stats.last_unparsed));
             }
         } else {
-            // Anything else seen while tracking - unrecognized line shape.
-            // Logged unconditionally (not just on a match) so a future log
-            // capture can show definitively whether the live RSSI stream
-            // is arriving at all.
-            applog("esp32_uart RX (track, unmatched): %s", line);
+            uart->track_stats.unparsed_lines++;
+            strlcpy(uart->track_stats.last_unparsed, line, sizeof(uart->track_stats.last_unparsed));
         }
     }
 }
@@ -450,6 +449,7 @@ void esp32_uart_wifi_track_ap_start(
     uart->mode = Esp32ModeWifiTrackAp;
     uart->track_ap_index = atoi(selector);
     strlcpy(uart->track_ap_essid, essid, sizeof(uart->track_ap_essid));
+    memset(&uart->track_stats, 0, sizeof(uart->track_stats));
 
     // `foxhunt -w` (Marauder's Signal Strength Scan command) silently
     // no-ops - doesn't even set .selected - if a scan is already running
@@ -481,7 +481,19 @@ void esp32_uart_wifi_track_ap_start(
 }
 
 void esp32_uart_wifi_track_poll(Esp32Uart* uart) {
-    esp32_uart_write_line(uart, "list -a");
+    // Deliberately not applog()'d: this now goes out once a second for as
+    // long as the Go screen is up, and a TX line per second is exactly the
+    // kind of steady SD-card churn that made the log unreadable before.
+    if(!uart->serial_handle) return;
+    furi_hal_serial_tx(uart->serial_handle, (const uint8_t*)"list -a\n", 8);
+    furi_hal_serial_tx_wait_complete(uart->serial_handle);
+}
+
+void esp32_uart_get_track_stats(Esp32Uart* uart, Esp32TrackStats* out) {
+    // Plain copy, no lock: the worker thread only ever increments these and
+    // the reader only logs them, so a torn read costs at most one
+    // off-by-one in a diagnostic counter.
+    *out = uart->track_stats;
 }
 
 void esp32_uart_stop(Esp32Uart* uart) {

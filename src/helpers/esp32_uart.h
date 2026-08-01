@@ -111,9 +111,41 @@ typedef struct {
 // Fired once per discovered device while in discovery mode (device picker).
 typedef void (*Esp32DeviceCallback)(const Esp32Device* device, void* context);
 
+// Where a tracking reading came from. These are NOT equally trustworthy,
+// which is the whole reason the caller gets told them apart: only the live
+// stream proves the board is actually still watching our AP.
+typedef enum {
+    // Pushed by the board on its own: Marauder's beacon sniffer printed
+    // "<essid> RSSI: <n>" because a freshly captured beacon moved the
+    // tracked AP's RSSI. Genuinely fresh, and proof `foxhunt -w` took.
+    Esp32RssiSourceLive,
+    // Read back out of a `list -a` dump we asked for. Fine as a fallback,
+    // but it's the same write-once number forever if `foxhunt -w` never
+    // took (see the `list -a` notes above), so a stream of these alone
+    // means "we have a value", never "the value is current".
+    Esp32RssiSourceListSnapshot,
+} Esp32RssiSource;
+
 // Fired with a fresh reading each time the current tracking target's RSSI
 // is seen again, while in "track" mode (Go screen).
-typedef void (*Esp32RssiCallback)(int8_t rssi, void* context);
+typedef void (*Esp32RssiCallback)(int8_t rssi, Esp32RssiSource source, void* context);
+
+// Line-shape tallies for the current tracking session, reset by
+// esp32_uart_wifi_track_ap_start(). Counted instead of logged per line:
+// applog() opens/writes/closes the SD card on every call, and doing that
+// from esp32_uart_handle_line() - i.e. on the UART worker thread, between
+// bytes still streaming in at 115200 - is slow enough to back up the RX
+// stream buffer and drop the very lines we're trying to diagnose. The
+// caller logs one summary line per poll instead.
+typedef struct {
+    uint32_t live_rssi_lines; // live "<essid> RSSI: <n>" pushes for our AP
+    uint32_t list_rssi_rows; // `list -a` rows matching our tracked index
+    uint32_t essid_mismatches; // live pushes, but for some other AP's essid
+    uint32_t unparsed_lines; // anything else seen while tracking
+    char last_unparsed[48]; // most recent of those, for eyeballing
+} Esp32TrackStats;
+
+void esp32_uart_get_track_stats(Esp32Uart* uart, Esp32TrackStats* out);
 
 Esp32Uart* esp32_uart_alloc(void);
 void esp32_uart_free(Esp32Uart* uart);
@@ -140,9 +172,11 @@ void esp32_uart_wifi_discovery_poll(Esp32Uart* uart);
 // by essid rather than index). The rssi callback then fires live,
 // pushed by the board itself as its sniffer sees fresh beacons for this
 // AP (see the big comment above) - no polling needed for the reading
-// itself. Call esp32_uart_wifi_track_poll() periodically anyway (e.g.
-// every 2s) as a fallback/staleness check via `list -a`'s (write-once)
-// snapshot. Also used to track a client "by proxy": since there's no real
+// itself. Call esp32_uart_wifi_track_poll() periodically anyway (every 1s
+// on the Go screen) as a fallback/staleness check via `list -a`'s
+// (write-once) snapshot. Safe to call again mid-session to re-issue
+// tracking if the live stream goes quiet. Also used to track a client
+// "by proxy": since there's no real
 // per-station RSSI (see above), tracking a client just means tracking
 // its parent AP instead - callers resolve that AP's selector/essid/channel
 // themselves and call this the same way.
