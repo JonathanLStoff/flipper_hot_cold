@@ -50,7 +50,7 @@ static HotColdApp* hot_cold_app_alloc(void) {
 
     app->wireless_type = WirelessTypeWifi;
     app->ir_mode = IrModeAll;
-    app->nfc_mode = NfcScanModeReader;
+    app->nfc_mode = NfcScanModeCard;
     app->min_signal_index = 0;
     app->sound_enabled = true;
 

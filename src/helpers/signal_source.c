@@ -342,7 +342,8 @@ SignalReading signal_source_poll(SignalSource* source) {
             reading.label,
             sizeof(reading.label),
             "%s",
-            source->config.nfc_mode == NfcScanModeCard ? "waiting for a reader" : "13.56MHz field");
+            source->config.nfc_mode == NfcScanModeReader ? "waiting for a reader" :
+                                                           "13.56MHz field");
         break;
 
     default:

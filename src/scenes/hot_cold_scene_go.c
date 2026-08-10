@@ -145,7 +145,7 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
             model.config_summary,
             sizeof(model.config_summary),
             "%s",
-            app->nfc_mode == NfcScanModeReader ? "Reader" : "Card");
+            app->nfc_mode == NfcScanModeCard ? "Card" : "Reader");
     }
 
     go_view_set_model(app->go_view, &model);

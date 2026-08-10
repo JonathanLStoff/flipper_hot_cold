@@ -97,8 +97,10 @@ static void configure_ir_mode_changed(VariableItem* item) {
 static void configure_nfc_mode_changed(VariableItem* item) {
     HotColdApp* app = variable_item_get_context(item);
     uint8_t index = variable_item_get_current_value_index(item);
-    app->nfc_mode = (index == 0) ? NfcScanModeReader : NfcScanModeCard;
-    variable_item_set_current_value_text(item, app->nfc_mode == NfcScanModeReader ? "Reader" : "Card");
+    // The label names what's being hunted, so "Card" is the mode that finds
+    // cards - see the NfcScanMode comment in helpers/nfc_scan.h.
+    app->nfc_mode = (index == 0) ? NfcScanModeCard : NfcScanModeReader;
+    variable_item_set_current_value_text(item, app->nfc_mode == NfcScanModeCard ? "Card" : "Reader");
 }
 
 static void configure_min_signal_changed(VariableItem* item) {
@@ -199,7 +201,7 @@ void hot_cold_scene_configure_on_enter(void* context) {
 
     if(wireless_type_has_nfc_mode(app->wireless_type)) {
         item = variable_item_list_add(list, "NFC Mode", 2, configure_nfc_mode_changed, app);
-        variable_item_set_current_value_index(item, app->nfc_mode == NfcScanModeReader ? 0 : 1);
+        variable_item_set_current_value_index(item, app->nfc_mode == NfcScanModeCard ? 0 : 1);
         configure_nfc_mode_changed(item);
         configure_row_map[configure_row_map_count++] = ConfigureRowNfcMode;
     }
