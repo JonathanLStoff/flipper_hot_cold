@@ -14,12 +14,13 @@ typedef enum {
     // protocol the firmware supports (ISO14443-3A/3B, ISO15693, FeliCa,
     // ...), not just one - see the NfcScanner note in nfc_scan.c.
     NfcScanModeReader,
-    // "Server": emulate a card so a *reader* can detect the Flipper -
-    // e.g. a phone that's actively polling for a card (like when it's
-    // sitting in a tap-to-pay UI) will never show up under Reader mode,
-    // since two readers facing each other don't see one another - only a
-    // reader talking to an emulated card does. See the big comment in
-    // nfc_scan.c for what's actually emulated and why.
+    // "Server": find a *reader* - e.g. a phone that's actively polling for
+    // a card (like when it's sitting in a tap-to-pay UI), or a terminal.
+    // Neither ever shows up under Reader mode, since two readers facing
+    // each other don't see one another. Detected purely by listening for
+    // their 13.56MHz carrier on the hardware's external field detector:
+    // protocol-agnostic, and the Flipper transmits nothing at all. See the
+    // big comment in nfc_scan.c.
     NfcScanModeCard,
 } NfcScanMode;
 
@@ -28,6 +29,11 @@ void nfc_scan_free(NfcScan* scan);
 
 void nfc_scan_start(NfcScan* scan, NfcScanMode mode);
 void nfc_scan_stop(NfcScan* scan);
+
+// False if the scan never got off the ground - in Card mode the NFC
+// hardware may already be held by something else, and a permanent 0% would
+// read as "no readers nearby" rather than "not actually listening".
+bool nfc_scan_is_running(NfcScan* scan);
 
 // Call periodically (e.g. every 100ms).
 uint8_t nfc_scan_poll_score(NfcScan* scan);

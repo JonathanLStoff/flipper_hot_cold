@@ -333,7 +333,10 @@ SignalReading signal_source_poll(SignalSource* source) {
 
     case WirelessTypeNfc:
         reading.is_dbm = false;
-        reading.valid = true;
+        // Same reasoning as Infrared above: false only if the NFC hardware
+        // couldn't be taken over, so a permanent 0% doesn't masquerade as
+        // "nothing nearby".
+        reading.valid = nfc_scan_is_running(source->nfc);
         reading.value = nfc_scan_poll_score(source->nfc);
         snprintf(
             reading.label,

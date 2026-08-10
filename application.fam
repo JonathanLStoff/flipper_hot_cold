@@ -5,7 +5,7 @@ App(
     entry_point="hot_cold_app",
     stack_size=4 * 1024,
     fap_category="GPIO",
-    fap_version="1.0",
+    fap_version="1.1",
     fap_icon="icons/hot_cold_10px.png",
     fap_description="Hot/cold proximity tracker for WiFi, Bluetooth, SubGHz, Infrared, RFID and NFC. WiFi scanning is done through an attached ESP32 Marauder board over UART; Bluetooth/SubGHz/IR/RFID/NFC use the Flipper's built-in radios.",
     fap_author="You",

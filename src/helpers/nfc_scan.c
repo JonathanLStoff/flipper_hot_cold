@@ -1,19 +1,17 @@
 #include "nfc_scan.h"
 #include "applog.h"
+#include <furi_hal_nfc.h>
 #include <nfc/nfc.h>
 #include <nfc/nfc_scanner.h>
-#include <nfc/nfc_listener.h>
-#include <nfc/nfc_device.h>
-#include <nfc/helpers/nfc_data_generator.h>
 #include <nfc/protocols/nfc_protocol.h>
-#include <nfc/protocols/iso14443_3a/iso14443_3a_listener.h>
 #include <stdlib.h>
 
 // Log evidence (2026-07-21) showed an early version of this file crashing
 // inside nfc_start() on the raw low-level `Nfc` transport - that's the
 // internal plumbing the protocol stack is built on, not something a FAP is
-// meant to drive directly. Everything here goes through the documented,
-// intended-for-apps layers instead.
+// meant to drive directly. Reader mode below goes through the documented,
+// intended-for-apps layer instead; card mode talks to furi_hal_nfc, which
+// is a different thing entirely (see below).
 //
 // ---------------------------------------------------------------- Reader
 //
@@ -41,39 +39,47 @@
 // Reader mode only ever detects passive tags/cards - it can't detect
 // another *reader*, like a phone sitting in a tap-to-pay UI. Two readers
 // pointed at each other don't talk at all; a reader only ever talks to a
-// card. To get noticed by a phone, the Flipper has to emulate a card
-// instead - that's NfcScanModeCard, built on NfcListener ("NFC card
-// emulation library"), the same thing behind the stock app's "Emulate"
-// screens.
+// card. So card mode answers the opposite question: is something out there
+// energizing the 13.56MHz band at me?
 //
-// The listener is allocated at the **Iso14443_3a** level, deliberately,
-// even though the card data we feed it is generated as a Mifare
-// Ultralight. The user callback passed to nfc_listener_start() receives
-// the events of the protocol the listener was allocated with, and
-// MfUltralightListenerEventType (mf_ultralight_listener.h) has exactly one
-// member: MfUltralightListenerEventTypeAuth. That fires only when a reader
-// sends PWD_AUTH to a password-protected tag - which a phone polling for a
-// card essentially never does. An MfUltralight listener therefore reports
-// nothing whatsoever for the case this mode exists to detect. Iso14443_3a
-// (iso14443_3a_listener.h) fires FieldOff / Halted / ReceivedStandardFrame
-// / ReceivedData, i.e. it actually tells us when a reader is talking to
-// us. We still need real card data to answer anticollision with, hence
-// generating an Ultralight and pulling its Iso14443_3a parent data back
-// out - nfc_data_generator_fill_data() is the same generator the stock app
-// uses for "Add Manually".
+// This used to be built on NfcListener - emulate a Mifare Ultralight and
+// score the Iso14443_3a listener events a reader's anticollision produces.
+// It worked only in the narrow case where the reader (a) polled with
+// ISO14443-3A specifically, and (b) got far enough through anticollision to
+// address us. A terminal sweeping type B / ISO15693 / FeliCa, or one that
+// simply energizes its field without completing an exchange, registered
+// nothing. It was also the worst kind of code to have on a hot path: the
+// listener has to answer inside the ISO14443-3A frame delay time, so the
+// callback was hard real-time, and it made the Flipper *transmit* - loudly
+// announcing itself to the very reader we're trying to quietly walk toward.
+//
+// What card mode uses now is the ST25R3916's external field detector, via
+// furi_hal_nfc_field_detect_start() / furi_hal_nfc_field_is_present(). It's
+// a hardware bit: set whenever a carrier of sufficient strength is present,
+// regardless of protocol, without us emitting anything at all. Same
+// approach as the nfc_canary app, and the same reason - the question
+// "is a reader nearby" is an RF question, not a protocol question.
+//
+// The catch, and the part that isn't obvious: readers do NOT emit a steady
+// carrier. Phones in reader mode pulse the field in bursts while polling,
+// and terminals gap theirs between anticollision attempts. Debouncing the
+// bit symmetrically is the wrong filter - it never holds still long enough,
+// so a real reader reads as noise and the score sits near zero while you're
+// standing right next to it. Hence the asymmetric latch in the worker
+// below: trigger on a short rising pulse, then stay latched until the field
+// has been *continuously* absent for NFC_FIELD_HOLDOFF_MS, which collapses a
+// whole burst train into one continuous "reader is here".
 //
 // ------------------------------------------------------- On not logging
 //
-// Neither callback writes to the SD card, and that is load-bearing rather
-// than tidiness. applog() does a file open/write/close per call. The
-// previous version of this file called it on every poller error (which the
-// ISO14443-3A poller emits ~10x/second whenever no card is present) and on
-// every single listener event. Both callbacks run on the NFC worker
-// thread, and the listener side is outright real-time: it has to answer a
-// reader inside the ISO14443-3A frame delay time, and an SD write there
-// blows straight through that budget - the reader gives up and the card is
-// never seen. The diagnostics are counters now, summarised at 1Hz from the
-// GUI thread by nfc_scan_poll_score().
+// Neither the scanner callback nor the field worker writes to the SD card,
+// and that is load-bearing rather than tidiness. applog() does a file
+// open/write/close per call. An earlier version called it on every poller
+// error (which the ISO14443-3A poller emits ~10x/second whenever no card is
+// present) and on every single listener event, from the NFC worker thread.
+// The field worker here wakes 50x/second and its thread is deliberately
+// sized for arithmetic, not for the storage stack. The diagnostics are
+// counters, summarised at 1Hz from the GUI thread by nfc_scan_poll_score().
 
 #define NFC_SCORE_DECAY_MS 2000
 
@@ -84,20 +90,34 @@
 
 #define NFC_LOG_INTERVAL_MS 1000
 
+// Card mode. EFD is a hardware bit; polling it is cheap. 20ms keeps the
+// latency well inside one 100ms Go tick while leaving the CPU mostly idle.
+#define NFC_FIELD_POLL_INTERVAL_MS 20
+
+// Card mode latch, asymmetric on purpose - see the big comment above.
+#define NFC_FIELD_MIN_PULSE_MS 20
+#define NFC_FIELD_HOLDOFF_MS 750
+
+// Card mode worker stack. Only ever does furi_hal_nfc calls and integer
+// arithmetic - no storage, no formatting.
+#define NFC_FIELD_WORKER_STACK 2048
+
 struct NfcScan {
-    Nfc* nfc;
+    Nfc* nfc; // Reader mode only
     NfcScanner* scanner; // Reader mode
-    NfcListener* listener; // Card mode
-    NfcDevice* device; // Card mode only - must outlive the listener, owns its data
+    FuriThread* worker; // Card mode - polls the external field detector
     NfcScanMode mode;
+
+    volatile bool worker_running; // Card mode: tells the worker to wind up
+    volatile bool hal_ok; // Card mode: did furi_hal_nfc_acquire() succeed
 
     volatile uint32_t last_hit_tick;
 
-    // Diagnostics, incremented on the NFC worker thread, read/logged on the
-    // GUI thread. Torn reads cost at most an off-by-one in a counter.
-    volatile uint32_t detections; // reader: scanner hits / card: reader talked to us
-    volatile uint32_t field_off_events; // card mode only: a reader's field went away
-    volatile uint32_t last_event_type; // most recent raw event type seen
+    // Diagnostics, incremented on a worker thread, read/logged on the GUI
+    // thread. Torn reads cost at most an off-by-one in a counter.
+    volatile uint32_t detections; // reader: scanner hits / card: field latches
+    volatile uint32_t raw_edges; // card mode: undebounced EFD transitions
+    volatile bool raw_field; // card mode: undebounced EFD bit right now
     volatile uint32_t last_protocol; // reader mode: first protocol detected
 
     uint32_t rescans; // reader mode: how many times we've restarted the scan
@@ -123,55 +143,90 @@ static void nfc_scan_scanner_cb(NfcScannerEvent event, void* context) {
     }
 }
 
-static NfcCommand nfc_scan_listener_cb(NfcGenericEvent event, void* context) {
+// Card mode. Fully passive: acquires the HAL, arms the external field
+// detector, and polls it. Nothing is ever transmitted.
+static int32_t nfc_scan_field_worker(void* context) {
     NfcScan* scan = context;
-    const Iso14443_3aListenerEvent* iso_event = event.event_data;
-    if(!iso_event) return NfcCommandContinue;
 
-    scan->last_event_type = (uint32_t)iso_event->type;
+    // Surface a dead/busy radio rather than failing silently - a HAL we
+    // never got hold of and a room with no readers in it look identical
+    // from the Go screen otherwise. nfc_scan_is_running() reports this back
+    // so the reading shows "--" instead of a permanent, plausible 0%.
+    if(furi_hal_nfc_acquire() != FuriHalNfcErrorNone) {
+        scan->hal_ok = false;
+        return -1;
+    }
+    scan->hal_ok = true;
 
-    // FieldOff is the *trailing* edge - it means a reader was here and has
-    // now gone, so scoring it would keep the bar up after the reader left.
-    // Everything else means a reader is actively talking to us right now.
-    if(iso_event->type == Iso14443_3aListenerEventTypeFieldOff) {
-        scan->field_off_events++;
-    } else {
-        scan->last_hit_tick = furi_get_tick();
-        scan->detections++;
+    furi_hal_nfc_low_power_mode_stop();
+    furi_hal_nfc_field_detect_start();
+
+    bool raw_last = false;
+    uint32_t raw_since = furi_get_tick();
+    bool latched = false;
+    uint32_t last_seen = 0;
+
+    while(scan->worker_running) {
+        bool raw = furi_hal_nfc_field_is_present();
+        uint32_t now = furi_get_tick();
+
+        if(raw) last_seen = now;
+
+        if(raw != raw_last) {
+            raw_last = raw;
+            raw_since = now;
+            scan->raw_field = raw;
+            scan->raw_edges++;
+        }
+
+        if(!latched) {
+            if(raw && (now - raw_since) >= furi_ms_to_ticks(NFC_FIELD_MIN_PULSE_MS)) {
+                latched = true;
+                scan->detections++;
+            }
+        } else if(!raw && (now - last_seen) >= furi_ms_to_ticks(NFC_FIELD_HOLDOFF_MS)) {
+            latched = false;
+        }
+
+        // Keep the freshness score pinned for as long as the latch holds,
+        // gaps in the burst train included. Because this runs while still
+        // latched, the moment the latch drops last_hit_tick is one poll
+        // interval old, so the score decays from a full 100 rather than
+        // stepping down by however long the hold-off was.
+        if(latched) scan->last_hit_tick = now;
+
+        furi_delay_ms(NFC_FIELD_POLL_INTERVAL_MS);
     }
 
-    return NfcCommandContinue;
+    // Leave the radio quiet - never exit with the front end powered up.
+    furi_hal_nfc_field_detect_stop();
+    furi_hal_nfc_low_power_mode_start();
+    furi_hal_nfc_release();
+
+    return 0;
 }
 
 NfcScan* nfc_scan_alloc(void) {
     NfcScan* scan = malloc(sizeof(NfcScan));
+    scan->nfc = NULL;
     scan->scanner = NULL;
-    scan->listener = NULL;
-    scan->device = NULL;
+    scan->worker = NULL;
     scan->mode = NfcScanModeReader;
+    scan->worker_running = false;
+    scan->hal_ok = false;
     scan->last_hit_tick = 0;
     scan->detections = 0;
-    scan->field_off_events = 0;
-    scan->last_event_type = 0;
+    scan->raw_edges = 0;
+    scan->raw_field = false;
     scan->last_protocol = 0;
     scan->rescans = 0;
     scan->last_log_tick = 0;
     scan->running = false;
-
-    applog("nfc_scan_alloc: calling nfc_alloc()");
-    scan->nfc = nfc_alloc();
-    applog("nfc_scan_alloc: nfc_alloc() returned %s", scan->nfc ? "non-null" : "NULL");
-
     return scan;
 }
 
 void nfc_scan_free(NfcScan* scan) {
-    if(scan->running) nfc_scan_stop(scan);
-    if(scan->nfc) {
-        applog("nfc_scan_free: calling nfc_free");
-        nfc_free(scan->nfc);
-        applog("nfc_scan_free: nfc_free returned");
-    }
+    nfc_scan_stop(scan);
     free(scan);
 }
 
@@ -179,99 +234,88 @@ void nfc_scan_start(NfcScan* scan, NfcScanMode mode) {
     applog("nfc_scan_start: mode=%d", mode);
     scan->last_hit_tick = 0;
     scan->detections = 0;
-    scan->field_off_events = 0;
-    scan->last_event_type = 0;
+    scan->raw_edges = 0;
+    scan->raw_field = false;
     scan->last_protocol = 0;
     scan->rescans = 0;
     scan->last_log_tick = 0;
     scan->mode = mode;
 
-    if(!scan->nfc) {
-        applog("nfc_scan_start: scan->nfc is NULL (alloc failed earlier) - aborting");
-        return;
-    }
-
     if(mode == NfcScanModeReader) {
+        // nfc_alloc() takes the exclusive furi_hal_nfc lock on the calling
+        // thread, and nfc_free() must release it from that same thread -
+        // hence allocating here and freeing in nfc_scan_stop() rather than
+        // holding it for the app's whole lifetime. Card mode deliberately
+        // never allocates one: its worker takes that lock itself.
+        applog("nfc_scan_start: calling nfc_alloc()");
+        scan->nfc = nfc_alloc();
+        applog("nfc_scan_start: nfc_alloc() returned %s", scan->nfc ? "non-null" : "NULL");
+        if(!scan->nfc) return;
+
         applog("nfc_scan_start: calling nfc_scanner_alloc");
         scan->scanner = nfc_scanner_alloc(scan->nfc);
         applog(
             "nfc_scan_start: nfc_scanner_alloc returned %s", scan->scanner ? "non-null" : "NULL");
-        if(!scan->scanner) return;
+        if(!scan->scanner) {
+            nfc_free(scan->nfc);
+            scan->nfc = NULL;
+            return;
+        }
 
         nfc_scanner_start(scan->scanner, nfc_scan_scanner_cb, scan);
         applog("nfc_scan_start: nfc_scanner_start returned");
     } else {
-        applog("nfc_scan_start: calling nfc_device_alloc + nfc_data_generator_fill_data");
-        scan->device = nfc_device_alloc();
-        nfc_data_generator_fill_data(NfcDataGeneratorTypeMfUltralight, scan->device);
-
-        NfcProtocol dev_protocol = nfc_device_get_protocol(scan->device);
-        applog("nfc_scan_start: generated device protocol=%d", dev_protocol);
-
-        // nfc_device_get_data() crashes outright (rather than returning
-        // NULL) if the requested protocol isn't in this device's hierarchy,
-        // so check before asking rather than after. MfUltralight is built
-        // on Iso14443_3a, so this holds - but it's cheap insurance against
-        // the generator type above ever being changed to something that
-        // isn't.
-        if(dev_protocol == NfcProtocolInvalid ||
-           !nfc_protocol_has_parent(dev_protocol, NfcProtocolIso14443_3a)) {
-            applog(
-                "nfc_scan_start: generated device isn't Iso14443_3a-based (protocol=%d) - aborting",
-                dev_protocol);
-            nfc_device_free(scan->device);
-            scan->device = NULL;
-            return;
-        }
-        const NfcDeviceData* data = nfc_device_get_data(scan->device, NfcProtocolIso14443_3a);
-
-        // Iso14443_3a, NOT MfUltralight - see the big comment at the top of
-        // this file. An MfUltralight listener only ever reports PWD_AUTH,
-        // which is not a thing a phone polling for a card sends.
-        applog("nfc_scan_start: calling nfc_listener_alloc(Iso14443_3a)");
-        scan->listener = nfc_listener_alloc(scan->nfc, NfcProtocolIso14443_3a, data);
-        applog(
-            "nfc_scan_start: nfc_listener_alloc returned %s",
-            scan->listener ? "non-null" : "NULL");
-        if(!scan->listener) {
-            nfc_device_free(scan->device);
-            scan->device = NULL;
-            return;
-        }
-
-        nfc_listener_start(scan->listener, nfc_scan_listener_cb, scan);
-        applog("nfc_scan_start: nfc_listener_start returned");
+        // hal_ok starts true so the reading is valid from the first tick;
+        // the worker only ever clears it, and it does so before it can
+        // possibly have reported a detection.
+        scan->hal_ok = true;
+        scan->worker_running = true;
+        scan->worker = furi_thread_alloc_ex(
+            "HotColdNfcField", NFC_FIELD_WORKER_STACK, nfc_scan_field_worker, scan);
+        furi_thread_start(scan->worker);
+        applog("nfc_scan_start: field detect worker started");
     }
 
     scan->running = true;
 }
 
 void nfc_scan_stop(NfcScan* scan) {
-    if(!scan->running) return;
+    // Not gated on `running`: a start() that bailed halfway leaves an Nfc
+    // instance holding the HAL lock, and that has to come back either way.
+    if(!scan->running && !scan->nfc && !scan->worker) return;
 
     applog(
-        "nfc_scan_stop: mode=%d detections=%lu field_off=%lu rescans=%lu",
+        "nfc_scan_stop: mode=%d detections=%lu raw_edges=%lu rescans=%lu",
         scan->mode,
         (unsigned long)scan->detections,
-        (unsigned long)scan->field_off_events,
+        (unsigned long)scan->raw_edges,
         (unsigned long)scan->rescans);
 
+    if(scan->worker) {
+        scan->worker_running = false;
+        furi_thread_join(scan->worker);
+        furi_thread_free(scan->worker);
+        scan->worker = NULL;
+    }
     if(scan->scanner) {
         nfc_scanner_stop(scan->scanner);
         nfc_scanner_free(scan->scanner);
         scan->scanner = NULL;
     }
-    if(scan->listener) {
-        nfc_listener_stop(scan->listener);
-        nfc_listener_free(scan->listener);
-        scan->listener = NULL;
-    }
-    if(scan->device) {
-        nfc_device_free(scan->device);
-        scan->device = NULL;
+    if(scan->nfc) {
+        nfc_free(scan->nfc);
+        scan->nfc = NULL;
     }
 
     scan->running = false;
+}
+
+bool nfc_scan_is_running(NfcScan* scan) {
+    if(!scan->running) return false;
+    // Card mode: the worker may have given up on a busy radio after start()
+    // already returned successfully.
+    if(scan->mode == NfcScanModeCard) return scan->hal_ok;
+    return true;
 }
 
 // Reader mode only. NfcScanner reports a detection and then considers its
@@ -300,15 +344,16 @@ static void nfc_scan_log_if_due(NfcScan* scan) {
     scan->last_log_tick = furi_get_tick();
 
     applog(
-        "nfc poll: mode=%d detections=%lu age=%lums field_off=%lu rescans=%lu last_event=%lu "
-        "last_proto=%lu",
+        "nfc poll: mode=%d detections=%lu age=%lums raw_field=%d raw_edges=%lu rescans=%lu "
+        "last_proto=%lu hal_ok=%d",
         scan->mode,
         (unsigned long)scan->detections,
         (unsigned long)(scan->last_hit_tick ? nfc_elapsed_ms_since(scan->last_hit_tick) : 0),
-        (unsigned long)scan->field_off_events,
+        scan->raw_field,
+        (unsigned long)scan->raw_edges,
         (unsigned long)scan->rescans,
-        (unsigned long)scan->last_event_type,
-        (unsigned long)scan->last_protocol);
+        (unsigned long)scan->last_protocol,
+        scan->hal_ok);
 }
 
 uint8_t nfc_scan_poll_score(NfcScan* scan) {

@@ -11,3 +11,4 @@ __pycache__/
 # rather commit the generated CSV directly.
 # vendor_db/oui_vendors.csv
 .claude/
+.vscode/
