@@ -48,6 +48,7 @@ static uint32_t go_last_beep_ms = 0;
 static bool go_beep_active = false;
 static uint32_t go_beep_end_ms = 0;
 static bool go_touch_detected = false;
+static uint32_t go_touch_hold_until = 0;
 static FuriHalAdcHandle* go_adc = NULL;
 static uint16_t go_a7_ring[16];
 static uint8_t go_a7_idx = 0;
@@ -393,12 +394,23 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
             if(go_a7_filled < 16) go_a7_filled++;
             uint32_t swing = 0;
             int32_t corr = 0;
-            go_touch_detected = go_a7_correlate_id(&swing, &corr);
+            bool matched = go_a7_correlate_id(&swing, &corr);
+            uint32_t now = furi_get_tick();
+            if(matched) {
+                // Reset 3-second hold timer on each decoded 0xD2 packet (never adds time)
+                go_touch_hold_until = now + furi_ms_to_ticks(3000);
+            }
+            go_touch_detected =
+                (go_touch_hold_until != 0) && ((int32_t)(go_touch_hold_until - now) > 0);
+            if(!go_touch_detected) {
+                go_touch_hold_until = 0;
+            }
             if((go_led_tick_counter % 10) == 0) {
                 applog(
-                    "CABLE_A7_ID: swing=%lu corr=%ld%% match=%d",
+                    "CABLE_A7_ID: swing=%lu corr=%ld%% match=%d hold=%d",
                     (unsigned long)swing,
                     (long)corr,
+                    (int)matched,
                     (int)go_touch_detected);
             }
             model.touch_detected = go_touch_detected;
@@ -447,6 +459,7 @@ void hot_cold_scene_go_on_enter(void* context) {
     go_muted = false;
     go_pulse_detected = false;
     go_touch_detected = false;
+    go_touch_hold_until = 0;
     go_beep_active = false;
     go_last_beep_ms = 0;
     go_freq_idx = 0;
@@ -531,6 +544,7 @@ void hot_cold_scene_go_on_exit(void* context) {
         furi_hal_gpio_init(&gpio_ext_pa7, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
     }
     go_touch_detected = false;
+    go_touch_hold_until = 0;
     go_view_set_input_callback(app->go_view, NULL, NULL);
     furi_timer_stop(go_timer);
     furi_timer_free(go_timer);
