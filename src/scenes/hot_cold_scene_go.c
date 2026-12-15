@@ -86,8 +86,24 @@ static int32_t go_percent_from_reading(const SignalReading* reading) {
 }
 
 static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
-    // LED tier, throttled so it doesn't fight its own blink sequences.
     go_led_tick_counter++;
+
+    // Cable Finder A7 touch: SOLID BLUE LED + 2800 Hz tone, overriding RF LED/beeps.
+    if(app->wireless_type == WirelessTypeCableFinder && go_touch_detected) {
+        notification_message(app->notifications, &sequence_set_only_blue_255);
+        if(go_speaker_acquired && app->sound_enabled && !go_muted) {
+            furi_hal_speaker_start(2800.0f, 0.85f);
+            go_beep_active = true;
+            go_beep_end_ms = furi_get_tick() + furi_ms_to_ticks(80);
+        }
+        return;
+    }
+
+    if(app->wireless_type == WirelessTypeCableFinder && !go_touch_detected) {
+        notification_message(app->notifications, &sequence_reset_blue);
+    }
+
+    // LED tier, throttled so it doesn't fight its own blink sequences.
     if(valid && (go_led_tick_counter % 5) == 0) {
         if(percent >= 65) {
             notification_message(app->notifications, &sequence_blink_green_100);
@@ -98,19 +114,8 @@ static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
         }
     }
 
-    // Sub-GHz / Cable Finder Geiger-counter beep + distinct GPIO 17 touch tone/LED
+    // Sub-GHz / Cable Finder Geiger-counter beep (RF only)
     if(go_is_subghz_mode(app->wireless_type)) {
-        if(app->wireless_type == WirelessTypeCableFinder && go_touch_detected) {
-            if((go_led_tick_counter % 4) == 0) {
-                notification_message(app->notifications, &sequence_blink_blue_100);
-            }
-            if(go_speaker_acquired && app->sound_enabled && !go_muted) {
-                furi_hal_speaker_start(2800.0f, 0.85f);
-                go_beep_active = true;
-                go_beep_end_ms = furi_get_tick() + furi_ms_to_ticks(80);
-            }
-            return;
-        }
         if(go_speaker_acquired) {
             uint32_t now = furi_get_tick();
             if(go_beep_active && now >= go_beep_end_ms) {
