@@ -96,15 +96,23 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
         canvas_draw_box(canvas, bar_x + 1, bar_y + 1, fill_w, bar_h - 2);
     }
 
-    // --- hot/cold word ---
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(
-        canvas,
-        64,
-        58,
-        AlignCenter,
-        AlignCenter,
-        m->touch_detected ? "CABLE TOUCH!" : hot_cold_word(percent, m->valid));
+    // --- hot/cold word / unmistakable GPIO 17 vs RF banner ---
+    if(m->touch_detected) {
+        canvas_draw_box(canvas, 0, 51, 128, 13);
+        canvas_set_color(canvas, ColorWhite);
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 58, AlignCenter, AlignCenter, "PIN17 TOUCH!");
+        canvas_set_color(canvas, ColorBlack);
+    } else {
+        canvas_set_font(canvas, FontPrimary);
+        char status[24];
+        if(m->is_cable_finder && m->valid) {
+            snprintf(status, sizeof(status), "RF: %s", hot_cold_word(percent, m->valid));
+        } else {
+            snprintf(status, sizeof(status), "%s", hot_cold_word(percent, m->valid));
+        }
+        canvas_draw_str_aligned(canvas, 64, 58, AlignCenter, AlignCenter, status);
+    }
 
     if(m->below_threshold) {
         canvas_set_font(canvas, FontSecondary);

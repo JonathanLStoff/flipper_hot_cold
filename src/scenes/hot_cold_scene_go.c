@@ -77,17 +77,21 @@ static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
         }
     }
 
-    // Sub-GHz / Cable Finder Geiger-counter beep + GPIO 17 touch confirmation tone
+    // Sub-GHz / Cable Finder Geiger-counter beep + distinct GPIO 17 touch tone/LED
     if(go_is_subghz_mode(app->wireless_type)) {
+        if(app->wireless_type == WirelessTypeCableFinder && go_touch_detected) {
+            if((go_led_tick_counter % 4) == 0) {
+                notification_message(app->notifications, &sequence_blink_blue_100);
+            }
+            if(go_speaker_acquired && app->sound_enabled && !go_muted) {
+                furi_hal_speaker_start(2800.0f, 0.85f);
+                go_beep_active = true;
+                go_beep_end_ms = furi_get_tick() + furi_ms_to_ticks(80);
+            }
+            return;
+        }
         if(go_speaker_acquired) {
             uint32_t now = furi_get_tick();
-            if(app->wireless_type == WirelessTypeCableFinder && go_touch_detected &&
-               app->sound_enabled && !go_muted) {
-                furi_hal_speaker_start(2400.0f, 0.8f);
-                go_beep_active = true;
-                go_beep_end_ms = now + furi_ms_to_ticks(60);
-                return;
-            }
             if(go_beep_active && now >= go_beep_end_ms) {
                 furi_hal_speaker_stop();
                 go_beep_active = false;
@@ -96,7 +100,7 @@ static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
                 uint32_t interval_ms = (uint32_t)(600 - (percent * 545 / 100));
                 if(interval_ms < 55) interval_ms = 55;
                 if(!go_beep_active && (now - go_last_beep_ms) >= furi_ms_to_ticks(interval_ms)) {
-                    float freq = 500.0f + ((float)percent * 17.0f);
+                    float freq = 500.0f + ((float)percent * 11.0f);
                     furi_hal_speaker_start(freq, 0.7f);
                     go_beep_active = true;
                     go_last_beep_ms = now;
@@ -307,10 +311,13 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         if(app->wireless_type == WirelessTypeCableFinder) {
             // GPIO Pin 17 (1W / center outside pogo nub) touch check —
             // strictly independent of the Sub-GHz radio RSSI.
+            model.is_cable_finder = true;
             go_touch_detected = !furi_hal_gpio_read(&gpio_ibutton);
             model.touch_detected = go_touch_detected;
             if(go_touch_detected) {
-                strlcpy(model.corner_text, "T!", sizeof(model.corner_text));
+                strlcpy(model.corner_text, "GPIO17", sizeof(model.corner_text));
+            } else if(reading.valid && percent > 0) {
+                strlcpy(model.corner_text, "RF", sizeof(model.corner_text));
             }
         }
     } else if(app->wireless_type == WirelessTypeInfrared) {

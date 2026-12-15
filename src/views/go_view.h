@@ -38,6 +38,7 @@ typedef struct {
     int32_t floor_dbm;
     bool pulse_detected;
     bool muted;
+    bool is_cable_finder;
     bool touch_detected;
 } GoViewModel;
 
