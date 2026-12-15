@@ -46,6 +46,28 @@ static uint32_t go_last_beep_ms = 0;
 static bool go_beep_active = false;
 static uint32_t go_beep_end_ms = 0;
 static bool go_touch_detected = false;
+static uint32_t go_cap_baseline = 0;
+
+// Single-wire capacitive charge-time sensor on GPIO Pin 17 (gpio_ibutton).
+// Works WITHOUT sharing a ground between Flipper and ESP32:
+// discharges Pin 17 LOW, switches to Input+PullUp, and counts loop cycles
+// until the pin rises HIGH. Touching a coax cable adds large capacitance
+// (or DC ground), spiking the charge count far above open-air baseline.
+static uint32_t go_pin17_measure_cap(void) {
+    uint32_t total = 0;
+    for(int s = 0; s < 4; s++) {
+        furi_hal_gpio_init(&gpio_ibutton, GpioModeOutputPushPull, GpioPullNo, GpioSpeedVeryHigh);
+        furi_hal_gpio_write(&gpio_ibutton, false);
+        furi_delay_us(30);
+        furi_hal_gpio_init(&gpio_ibutton, GpioModeInput, GpioPullUp, GpioSpeedVeryHigh);
+        uint32_t count = 0;
+        while(!furi_hal_gpio_read(&gpio_ibutton) && count < 600) {
+            count++;
+        }
+        total += count;
+    }
+    return total / 4;
+}
 
 static inline bool go_is_subghz_mode(WirelessType t) {
     return t == WirelessTypeSubGhz || t == WirelessTypeCableFinder;
@@ -310,10 +332,13 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         model.pulse_detected = go_pulse_detected;
         model.muted = go_muted;
         if(app->wireless_type == WirelessTypeCableFinder) {
-            // GPIO Pin 17 (1W / center outside pogo nub) touch check —
-            // strictly independent of the Sub-GHz radio RSSI.
+            // Single-wire capacitive touch check on GPIO Pin 17 (far tip nub) —
+            // works WITHOUT sharing a ground and is independent of Sub-GHz RSSI.
             model.is_cable_finder = true;
-            go_touch_detected = !furi_hal_gpio_read(&gpio_ibutton);
+            uint32_t cap = go_pin17_measure_cap();
+            uint32_t thresh = go_cap_baseline + 6;
+            if(thresh < 10) thresh = 10;
+            go_touch_detected = (cap >= thresh);
             model.touch_detected = go_touch_detected;
             if(go_touch_detected) {
                 strlcpy(model.corner_text, "GPIO17", sizeof(model.corner_text));
@@ -366,7 +391,7 @@ void hot_cold_scene_go_on_enter(void* context) {
     if(app->wireless_type == WirelessTypeCableFinder) {
         app->frequency = 433920000;
         furi_hal_ibutton_pin_configure();
-        furi_hal_gpio_init(&gpio_ibutton, GpioModeInput, GpioPullUp, GpioSpeedLow);
+        go_cap_baseline = go_pin17_measure_cap();
     } else if(app->wireless_type == WirelessTypeSubGhz && app->frequency == 0) {
         app->frequency = 433920000;
     }
