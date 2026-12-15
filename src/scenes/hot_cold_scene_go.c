@@ -345,7 +345,7 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
                 uint32_t swing =
                     (go_a7_win_max > go_a7_win_min) ? (go_a7_win_max - go_a7_win_min) : 0;
                 go_touch_detected =
-                    (go_a7_win_max >= 100) && (go_a7_win_min <= 70) && (swing >= 70);
+                    (go_a7_win_max >= 85) && (go_a7_win_min <= 70) && (swing >= 65);
                 applog(
                     "CABLE_A7_WIN: min=%lu max=%lu swing=%lu touch=%d",
                     (unsigned long)go_a7_win_min,
