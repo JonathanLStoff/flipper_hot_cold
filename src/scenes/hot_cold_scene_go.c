@@ -306,7 +306,14 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         model.muted = go_muted;
         if(app->wireless_type == WirelessTypeCableFinder) {
             bool pin17_low = !furi_hal_gpio_read(&gpio_ibutton);
-            go_touch_detected = pin17_low && reading.valid && (reading.value >= go_floor_dbm);
+            // Require ALL THREE so random metal or ground on a different wire
+            // cannot false-trigger:
+            //   1) Physical contact on GPIO 17 / center pogo nub (pin17_low)
+            //   2) Active 100ms pulsed beacon rhythm (go_pulse_detected)
+            //   3) Direct-contact RF strength (>= -58 dBm EMA or >= -55 dBm peak)
+            bool direct_rf_match =
+                reading.valid && (reading.value >= -58 || go_pulse_max >= -55);
+            go_touch_detected = pin17_low && go_pulse_detected && direct_rf_match;
             model.touch_detected = go_touch_detected;
             if(go_touch_detected) {
                 strlcpy(model.corner_text, "T!", sizeof(model.corner_text));
