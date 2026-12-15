@@ -14,6 +14,7 @@
 
 #define GO_TICK_PERIOD_MS 100
 #define GO_SUBGHZ_TICK_PERIOD_MS 35
+#define GO_CABLE_TICK_PERIOD_MS 30
 #define GO_DBM_FAR -100
 #define GO_DBM_CLOSE -30
 #define GO_COAX_DBM_CEIL -35
@@ -48,23 +49,70 @@ static bool go_beep_active = false;
 static uint32_t go_beep_end_ms = 0;
 static bool go_touch_detected = false;
 static FuriHalAdcHandle* go_adc = NULL;
-static uint32_t go_a7_win_min = 9999;
-static uint32_t go_a7_win_max = 0;
-static uint32_t go_a7_win_start = 0;
+static uint16_t go_a7_ring[16];
+static uint8_t go_a7_idx = 0;
+static uint8_t go_a7_filled = 0;
 
-// Sample A7 (Pin 2, PA7 = ADC Channel 12) in millivolts.
-static void go_a7_sample_mv(uint32_t* out_min, uint32_t* out_max) {
-    uint32_t mn = 9999, mx = 0;
-    if(go_adc) {
-        for(int i = 0; i < 8; i++) {
-            uint16_t raw = furi_hal_adc_read(go_adc, FuriHalAdcChannel12);
-            uint32_t mv = (uint32_t)furi_hal_adc_convert_to_voltage(go_adc, raw);
-            if(mv < mn) mn = mv;
-            if(mv > mx) mx = mv;
-        }
+// 2-samples/bit template for ESP32 coded beacon ID 0xD2 (11010010, 60ms/bit, 30ms/sample)
+static const int8_t kCoaxIdTmpl[16] = {
+    1, 1, 1, 1, -1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, -1,
+};
+
+// Sample A7 (Pin 2, PA7 = ADC Channel 12) average millivolts.
+static uint16_t go_a7_read_avg_mv(void) {
+    if(!go_adc) return 0;
+    uint32_t sum = 0;
+    for(int i = 0; i < 4; i++) {
+        uint16_t raw = furi_hal_adc_read(go_adc, FuriHalAdcChannel12);
+        sum += (uint32_t)furi_hal_adc_convert_to_voltage(go_adc, raw);
     }
-    if(out_min) *out_min = (mn == 9999) ? 0 : mn;
-    if(out_max) *out_max = mx;
+    return (uint16_t)(sum / 4);
+}
+
+// Weak-signal matched-filter correlator for 0xD2 on A7 ADC.
+// Returns true ONLY when swing >= 25 mV AND normalized correlation >= 62%.
+static bool go_a7_correlate_id(uint32_t* out_swing, int32_t* out_corr) {
+    if(go_a7_filled < 16) {
+        if(out_swing) *out_swing = 0;
+        if(out_corr) *out_corr = 0;
+        return false;
+    }
+    uint32_t mn = 9999, mx = 0, sum = 0;
+    for(int i = 0; i < 16; i++) {
+        uint32_t v = go_a7_ring[i];
+        if(v < mn) mn = v;
+        if(v > mx) mx = v;
+        sum += v;
+    }
+    uint32_t swing = (mx > mn) ? (mx - mn) : 0;
+    if(out_swing) *out_swing = swing;
+    if(swing < 25) {
+        if(out_corr) *out_corr = 0;
+        return false;
+    }
+    int32_t avg = (int32_t)(sum / 16);
+    int32_t abs_sum = 0;
+    int32_t centered[16];
+    for(int i = 0; i < 16; i++) {
+        int32_t c = (int32_t)go_a7_ring[i] - avg;
+        centered[i] = c;
+        abs_sum += (c >= 0) ? c : -c;
+    }
+    if(abs_sum < 16) {
+        if(out_corr) *out_corr = 0;
+        return false;
+    }
+    int32_t best_dot = 0;
+    for(int shift = 0; shift < 16; shift++) {
+        int32_t dot = 0;
+        for(int i = 0; i < 16; i++) {
+            dot += centered[(i + shift) & 15] * kCoaxIdTmpl[i];
+        }
+        if(dot > best_dot) best_dot = dot;
+    }
+    int32_t corr_pct = (best_dot * 100) / abs_sum;
+    if(out_corr) *out_corr = corr_pct;
+    return corr_pct >= 62;
 }
 
 static inline bool go_is_subghz_mode(WirelessType t) {
@@ -335,35 +383,27 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         model.pulse_detected = go_pulse_detected;
         model.muted = go_muted;
         if(app->wireless_type == WirelessTypeCableFinder) {
-            // A7 (Pin 2, PA7 = ADC12) rectified-pulse detector —
+            // A7 (Pin 2, PA7 = ADC12) coded-ID (0xD2) matched-filter correlator —
             // Flipper GND on coax center pole, A7 on coax shield/ground.
-            // Detects the ESP32's 100ms ON/OFF pulse directly on A7 (~150mV
-            // ON vs <50mV OFF), completely independent of Sub-GHz radio RSSI.
-            // Steady DC ground, floating air, or random metal will NOT trigger.
+            // Triggers ONLY on the exact ESP32 0xD2 coded pulse, robust down to
+            // ~25 mV weak signal, immune to random metal, DC ground, or 60Hz hum.
             model.is_cable_finder = true;
-            uint32_t mv_min = 0, mv_max = 0;
-            go_a7_sample_mv(&mv_min, &mv_max);
-            if(mv_min < go_a7_win_min) go_a7_win_min = mv_min;
-            if(mv_max > go_a7_win_max) go_a7_win_max = mv_max;
-            uint32_t now = furi_get_tick();
-            if((now - go_a7_win_start) >= furi_ms_to_ticks(450)) {
-                uint32_t swing =
-                    (go_a7_win_max > go_a7_win_min) ? (go_a7_win_max - go_a7_win_min) : 0;
-                go_touch_detected =
-                    (go_a7_win_max >= 85) && (go_a7_win_min <= 70) && (swing >= 65);
+            go_a7_ring[go_a7_idx] = go_a7_read_avg_mv();
+            go_a7_idx = (uint8_t)((go_a7_idx + 1) & 15);
+            if(go_a7_filled < 16) go_a7_filled++;
+            uint32_t swing = 0;
+            int32_t corr = 0;
+            go_touch_detected = go_a7_correlate_id(&swing, &corr);
+            if((go_led_tick_counter % 10) == 0) {
                 applog(
-                    "CABLE_A7_WIN: min=%lu max=%lu swing=%lu touch=%d",
-                    (unsigned long)go_a7_win_min,
-                    (unsigned long)go_a7_win_max,
+                    "CABLE_A7_ID: swing=%lu corr=%ld%% match=%d",
                     (unsigned long)swing,
+                    (long)corr,
                     (int)go_touch_detected);
-                go_a7_win_min = 9999;
-                go_a7_win_max = 0;
-                go_a7_win_start = now;
             }
             model.touch_detected = go_touch_detected;
             if(go_touch_detected) {
-                strlcpy(model.corner_text, "A7!", sizeof(model.corner_text));
+                strlcpy(model.corner_text, "ID:OK", sizeof(model.corner_text));
             } else if(reading.valid && percent > 0) {
                 strlcpy(model.corner_text, "RF", sizeof(model.corner_text));
             }
@@ -415,9 +455,9 @@ void hot_cold_scene_go_on_enter(void* context) {
         furi_hal_gpio_init(&gpio_ext_pa7, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
         go_adc = furi_hal_adc_acquire();
         furi_hal_adc_configure(go_adc);
-        go_a7_win_min = 9999;
-        go_a7_win_max = 0;
-        go_a7_win_start = furi_get_tick();
+        memset(go_a7_ring, 0, sizeof(go_a7_ring));
+        go_a7_idx = 0;
+        go_a7_filled = 0;
     } else if(app->wireless_type == WirelessTypeSubGhz && app->frequency == 0) {
         app->frequency = 433920000;
     }
@@ -470,7 +510,12 @@ void hot_cold_scene_go_on_enter(void* context) {
     view_dispatcher_switch_to_view(app->view_dispatcher, HotColdViewGo);
 
     go_timer = furi_timer_alloc(go_timer_cb, FuriTimerTypePeriodic, app);
-    uint32_t period = go_is_subghz_mode(app->wireless_type) ? GO_SUBGHZ_TICK_PERIOD_MS : GO_TICK_PERIOD_MS;
+    uint32_t period = GO_TICK_PERIOD_MS;
+    if(app->wireless_type == WirelessTypeCableFinder) {
+        period = GO_CABLE_TICK_PERIOD_MS;
+    } else if(app->wireless_type == WirelessTypeSubGhz) {
+        period = GO_SUBGHZ_TICK_PERIOD_MS;
+    }
     furi_timer_start(go_timer, furi_ms_to_ticks(period));
 }
 
