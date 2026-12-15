@@ -45,19 +45,18 @@ static const char* kCableFinderDetails =
     "min floor = -75 dBm.\n\n"
     "2) TOUCH CHECK (GPIO 17):\n"
     "Uses GPIO Pin 17 (1W),\n"
-    "which is the CENTER nub\n"
+    "which is the FAR TIP nub\n"
     "of the 3 outside pogo\n"
     "nubs on the Flipper:\n\n"
-    "  (o)    [O]    (o)\n"
-    "  GND   PIN17   GND\n"
-    "         ^^^\n"
-    "   USE CENTER NUB!\n\n"
-    "Touch the center nub (or\n"
+    "  (o)    (o)    [O]\n"
+    "  GND    GND   PIN17\n"
+    "                ^^^\n"
+    "         USE FAR TIP NUB!\n\n"
+    "Touch the FAR TIP nub (or\n"
     "GPIO 17 probe) to the\n"
     "cable's shield/ground.\n"
-    "Triggers CABLE TOUCH!\n"
-    "only when it touches the\n"
-    "matching 433.92 MHz run.\n";
+    "Flashes PIN17 TOUCH! +\n"
+    "blue LED + 2800Hz tone.\n";
 
 static void configure_update_device_text(HotColdApp* app, VariableItem* item) {
     if(!app->target_selected) {

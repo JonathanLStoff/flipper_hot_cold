@@ -1,6 +1,7 @@
 #include "../hot_cold_i.h"
 #include "../helpers/ble_scan.h"
 #include <furi_hal_gpio.h>
+#include <furi_hal_ibutton.h>
 #include <furi_hal_resources.h>
 #include <stdio.h>
 #include <string.h>
@@ -364,6 +365,7 @@ void hot_cold_scene_go_on_enter(void* context) {
     go_freq_idx = 0;
     if(app->wireless_type == WirelessTypeCableFinder) {
         app->frequency = 433920000;
+        furi_hal_ibutton_pin_configure();
         furi_hal_gpio_init(&gpio_ibutton, GpioModeInput, GpioPullUp, GpioSpeedLow);
     } else if(app->wireless_type == WirelessTypeSubGhz && app->frequency == 0) {
         app->frequency = 433920000;
@@ -426,7 +428,7 @@ void hot_cold_scene_go_on_exit(void* context) {
 
     applog("go_on_exit");
     if(app->wireless_type == WirelessTypeCableFinder) {
-        furi_hal_gpio_init(&gpio_ibutton, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
+        furi_hal_ibutton_pin_reset();
     }
     go_touch_detected = false;
     go_view_set_input_callback(app->go_view, NULL, NULL);
