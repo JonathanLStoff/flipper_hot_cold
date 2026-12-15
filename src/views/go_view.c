@@ -101,7 +101,7 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
         canvas_draw_box(canvas, 0, 51, 128, 13);
         canvas_set_color(canvas, ColorWhite);
         canvas_set_font(canvas, FontPrimary);
-        canvas_draw_str_aligned(canvas, 64, 58, AlignCenter, AlignCenter, "PIN17 TOUCH!");
+        canvas_draw_str_aligned(canvas, 64, 58, AlignCenter, AlignCenter, "A7 TOUCH!");
         canvas_set_color(canvas, ColorBlack);
     } else {
         canvas_set_font(canvas, FontPrimary);

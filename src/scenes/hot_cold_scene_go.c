@@ -1,5 +1,6 @@
 #include "../hot_cold_i.h"
 #include "../helpers/ble_scan.h"
+#include <furi_hal_adc.h>
 #include <furi_hal_gpio.h>
 #include <furi_hal_ibutton.h>
 #include <furi_hal_resources.h>
@@ -46,27 +47,24 @@ static uint32_t go_last_beep_ms = 0;
 static bool go_beep_active = false;
 static uint32_t go_beep_end_ms = 0;
 static bool go_touch_detected = false;
-static uint32_t go_cap_baseline = 0;
+static FuriHalAdcHandle* go_adc = NULL;
+static uint32_t go_a7_win_min = 9999;
+static uint32_t go_a7_win_max = 0;
+static uint32_t go_a7_win_start = 0;
 
-// Single-wire capacitive charge-time sensor on GPIO Pin 17 (gpio_ibutton).
-// Works WITHOUT sharing a ground between Flipper and ESP32:
-// discharges Pin 17 LOW, switches to Input+PullUp, and counts loop cycles
-// until the pin rises HIGH. Touching a coax cable adds large capacitance
-// (or DC ground), spiking the charge count far above open-air baseline.
-static uint32_t go_pin17_measure_cap(void) {
-    uint32_t total = 0;
-    for(int s = 0; s < 4; s++) {
-        furi_hal_gpio_init(&gpio_ibutton, GpioModeOutputPushPull, GpioPullNo, GpioSpeedVeryHigh);
-        furi_hal_gpio_write(&gpio_ibutton, false);
-        furi_delay_us(30);
-        furi_hal_gpio_init(&gpio_ibutton, GpioModeInput, GpioPullUp, GpioSpeedVeryHigh);
-        uint32_t count = 0;
-        while(!furi_hal_gpio_read(&gpio_ibutton) && count < 600) {
-            count++;
+// Sample A7 (Pin 2, PA7 = ADC Channel 12) in millivolts.
+static void go_a7_sample_mv(uint32_t* out_min, uint32_t* out_max) {
+    uint32_t mn = 9999, mx = 0;
+    if(go_adc) {
+        for(int i = 0; i < 8; i++) {
+            uint16_t raw = furi_hal_adc_read(go_adc, FuriHalAdcChannel12);
+            uint32_t mv = (uint32_t)furi_hal_adc_convert_to_voltage(go_adc, raw);
+            if(mv < mn) mn = mv;
+            if(mv > mx) mx = mv;
         }
-        total += count;
     }
-    return total / 4;
+    if(out_min) *out_min = (mn == 9999) ? 0 : mn;
+    if(out_max) *out_max = mx;
 }
 
 static inline bool go_is_subghz_mode(WirelessType t) {
@@ -332,16 +330,35 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         model.pulse_detected = go_pulse_detected;
         model.muted = go_muted;
         if(app->wireless_type == WirelessTypeCableFinder) {
-            // Single-wire capacitive touch check on GPIO Pin 17 (far tip nub) —
-            // works WITHOUT sharing a ground and is independent of Sub-GHz RSSI.
+            // A7 (Pin 2, PA7 = ADC12) rectified-pulse detector —
+            // Flipper GND on coax center pole, A7 on coax shield/ground.
+            // Detects the ESP32's 100ms ON/OFF pulse directly on A7 (~150mV
+            // ON vs <50mV OFF), completely independent of Sub-GHz radio RSSI.
+            // Steady DC ground, floating air, or random metal will NOT trigger.
             model.is_cable_finder = true;
-            uint32_t cap = go_pin17_measure_cap();
-            uint32_t thresh = go_cap_baseline + 6;
-            if(thresh < 10) thresh = 10;
-            go_touch_detected = (cap >= thresh);
+            uint32_t mv_min = 0, mv_max = 0;
+            go_a7_sample_mv(&mv_min, &mv_max);
+            if(mv_min < go_a7_win_min) go_a7_win_min = mv_min;
+            if(mv_max > go_a7_win_max) go_a7_win_max = mv_max;
+            uint32_t now = furi_get_tick();
+            if((now - go_a7_win_start) >= furi_ms_to_ticks(450)) {
+                uint32_t swing =
+                    (go_a7_win_max > go_a7_win_min) ? (go_a7_win_max - go_a7_win_min) : 0;
+                go_touch_detected =
+                    (go_a7_win_max >= 100) && (go_a7_win_min <= 70) && (swing >= 70);
+                applog(
+                    "CABLE_A7_WIN: min=%lu max=%lu swing=%lu touch=%d",
+                    (unsigned long)go_a7_win_min,
+                    (unsigned long)go_a7_win_max,
+                    (unsigned long)swing,
+                    (int)go_touch_detected);
+                go_a7_win_min = 9999;
+                go_a7_win_max = 0;
+                go_a7_win_start = now;
+            }
             model.touch_detected = go_touch_detected;
             if(go_touch_detected) {
-                strlcpy(model.corner_text, "GPIO17", sizeof(model.corner_text));
+                strlcpy(model.corner_text, "A7!", sizeof(model.corner_text));
             } else if(reading.valid && percent > 0) {
                 strlcpy(model.corner_text, "RF", sizeof(model.corner_text));
             }
@@ -390,8 +407,12 @@ void hot_cold_scene_go_on_enter(void* context) {
     go_freq_idx = 0;
     if(app->wireless_type == WirelessTypeCableFinder) {
         app->frequency = 433920000;
-        furi_hal_ibutton_pin_configure();
-        go_cap_baseline = go_pin17_measure_cap();
+        furi_hal_gpio_init(&gpio_ext_pa7, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
+        go_adc = furi_hal_adc_acquire();
+        furi_hal_adc_configure(go_adc);
+        go_a7_win_min = 9999;
+        go_a7_win_max = 0;
+        go_a7_win_start = furi_get_tick();
     } else if(app->wireless_type == WirelessTypeSubGhz && app->frequency == 0) {
         app->frequency = 433920000;
     }
@@ -453,7 +474,11 @@ void hot_cold_scene_go_on_exit(void* context) {
 
     applog("go_on_exit");
     if(app->wireless_type == WirelessTypeCableFinder) {
-        furi_hal_ibutton_pin_reset();
+        if(go_adc) {
+            furi_hal_adc_release(go_adc);
+            go_adc = NULL;
+        }
+        furi_hal_gpio_init(&gpio_ext_pa7, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
     }
     go_touch_detected = false;
     go_view_set_input_callback(app->go_view, NULL, NULL);
