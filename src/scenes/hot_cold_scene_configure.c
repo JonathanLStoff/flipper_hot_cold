@@ -12,6 +12,7 @@
 // GO rows are always present.
 
 typedef enum {
+    ConfigureRowCableDetails,
     ConfigureRowDevice,
     ConfigureRowChannel,
     ConfigureRowFrequency,
@@ -28,6 +29,35 @@ typedef enum {
 // single-instance, so file-scope state here is safe.
 static ConfigureRow configure_row_map[ConfigureRowCount];
 static size_t configure_row_map_count;
+static bool showing_cable_details = false;
+
+static const char* kCableFinderDetails =
+    "CABLE FINDER SETUP\n"
+    "==================\n"
+    "1) 433.920 MHz ANTENNA:\n"
+    "Wire the coax GROUND\n"
+    "(outer shield/braid) to\n"
+    "the CENTER POLE (inside)\n"
+    "of the 433.920 MHz CC1101\n"
+    "antenna, and coax inner\n"
+    "core to RF ground.\n"
+    "Locked to 433.92 MHz,\n"
+    "min floor = -75 dBm.\n\n"
+    "2) TOUCH CHECK (GPIO 17):\n"
+    "Uses GPIO Pin 17 (1W),\n"
+    "which is the CENTER nub\n"
+    "of the 3 outside pogo\n"
+    "nubs on the Flipper:\n\n"
+    "  (o)    [O]    (o)\n"
+    "  GND   PIN17   GND\n"
+    "         ^^^\n"
+    "   USE CENTER NUB!\n\n"
+    "Touch the center nub (or\n"
+    "GPIO 17 probe) to the\n"
+    "cable's shield/ground.\n"
+    "Triggers CABLE TOUCH!\n"
+    "only when it touches the\n"
+    "matching 433.92 MHz run.\n";
 
 static void configure_update_device_text(HotColdApp* app, VariableItem* item) {
     if(!app->target_selected) {
@@ -126,6 +156,12 @@ static void configure_enter_callback(void* context, uint32_t index) {
     if(index >= configure_row_map_count) return;
 
     switch(configure_row_map[index]) {
+    case ConfigureRowCableDetails:
+        text_box_set_text(app->cable_details_box, kCableFinderDetails);
+        text_box_set_focus(app->cable_details_box, TextBoxFocusStart);
+        showing_cable_details = true;
+        view_dispatcher_switch_to_view(app->view_dispatcher, HotColdViewCableDetails);
+        break;
     case ConfigureRowDevice:
         scene_manager_next_scene(app->scene_manager, HotColdSceneDeviceScan);
         break;
@@ -150,6 +186,13 @@ void hot_cold_scene_configure_on_enter(void* context) {
     configure_row_map_count = 0;
 
     VariableItem* item;
+    showing_cable_details = false;
+
+    if(app->wireless_type == WirelessTypeCableFinder) {
+        item = variable_item_list_add(list, "Setup & Pinout Guide", 1, NULL, app);
+        variable_item_set_current_value_text(item, "Read >");
+        configure_row_map[configure_row_map_count++] = ConfigureRowCableDetails;
+    }
 
     if(wireless_type_has_device_target(app->wireless_type)) {
         item = variable_item_list_add(list, "Device", 1, NULL, app);
@@ -240,8 +283,12 @@ void hot_cold_scene_configure_on_enter(void* context) {
 }
 
 bool hot_cold_scene_configure_on_event(void* context, SceneManagerEvent event) {
-    UNUSED(context);
-    UNUSED(event);
+    HotColdApp* app = context;
+    if(event.type == SceneManagerEventTypeBack && showing_cable_details) {
+        showing_cable_details = false;
+        view_dispatcher_switch_to_view(app->view_dispatcher, HotColdViewVariableItemList);
+        return true;
+    }
     return false;
 }
 

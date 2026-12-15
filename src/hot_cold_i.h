@@ -6,6 +6,7 @@
 #include <gui/view_dispatcher.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/variable_item_list.h>
+#include <gui/modules/text_box.h>
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
@@ -45,6 +46,7 @@ typedef enum {
     HotColdViewSubmenu,
     HotColdViewVariableItemList,
     HotColdViewGo,
+    HotColdViewCableDetails,
 } HotColdViewId;
 
 // "Minimum signal" presets. WiFi/Bluetooth/SubGHz use real dBm; Infrared/
@@ -83,6 +85,7 @@ typedef struct HotColdApp {
     Submenu* submenu;
     VariableItemList* variable_item_list;
     GoView* go_view;
+    TextBox* cable_details_box;
 
     Storage* storage;
     NotificationApp* notifications;

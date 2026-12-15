@@ -44,6 +44,13 @@ static HotColdApp* hot_cold_app_alloc(void) {
     app->go_view = go_view_alloc();
     view_dispatcher_add_view(app->view_dispatcher, HotColdViewGo, go_view_get_view(app->go_view));
 
+    app->cable_details_box = text_box_alloc();
+    text_box_set_font(app->cable_details_box, TextBoxFontText);
+    view_dispatcher_add_view(
+        app->view_dispatcher,
+        HotColdViewCableDetails,
+        text_box_get_view(app->cable_details_box));
+
     app->esp32 = esp32_uart_alloc();
     app->signal_source = signal_source_alloc(app->esp32);
     app->mac_vendor_db = mac_vendor_db_alloc(app->storage);
@@ -58,6 +65,9 @@ static HotColdApp* hot_cold_app_alloc(void) {
 }
 
 static void hot_cold_app_free(HotColdApp* app) {
+    view_dispatcher_remove_view(app->view_dispatcher, HotColdViewCableDetails);
+    text_box_free(app->cable_details_box);
+
     view_dispatcher_remove_view(app->view_dispatcher, HotColdViewGo);
     go_view_free(app->go_view);
 

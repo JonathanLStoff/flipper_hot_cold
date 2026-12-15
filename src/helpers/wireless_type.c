@@ -7,6 +7,7 @@ const char* const wireless_type_names[WirelessTypeCount] = {
     [WirelessTypeInfrared] = "Infrared",
     [WirelessTypeRfid] = "RFID (125 kHz)",
     [WirelessTypeNfc] = "NFC",
+    [WirelessTypeCableFinder] = "Cable Finder",
 };
 
 const char* const wireless_type_names_short[WirelessTypeCount] = {
@@ -16,4 +17,5 @@ const char* const wireless_type_names_short[WirelessTypeCount] = {
     [WirelessTypeInfrared] = "IR",
     [WirelessTypeRfid] = "RFID",
     [WirelessTypeNfc] = "NFC",
+    [WirelessTypeCableFinder] = "Cable",
 };

@@ -123,8 +123,11 @@ void signal_source_start(SignalSource* source, const SignalSourceConfig* config)
         ble_scan_start(source->ble, config->channel);
         break;
     case WirelessTypeSubGhz:
+    case WirelessTypeCableFinder:
         source->subghz = subghz_scan_alloc();
-        subghz_scan_start(source->subghz, config->frequency);
+        subghz_scan_start(
+            source->subghz,
+            config->type == WirelessTypeCableFinder ? 433920000 : config->frequency);
         break;
     case WirelessTypeInfrared:
         source->infrared = infrared_scan_alloc();
@@ -160,6 +163,7 @@ void signal_source_stop(SignalSource* source) {
         }
         break;
     case WirelessTypeSubGhz:
+    case WirelessTypeCableFinder:
         if(source->subghz) {
             subghz_scan_free(source->subghz);
             source->subghz = NULL;
@@ -296,7 +300,8 @@ SignalReading signal_source_poll(SignalSource* source) {
         break;
     }
 
-    case WirelessTypeSubGhz: {
+    case WirelessTypeSubGhz:
+    case WirelessTypeCableFinder: {
         float rssi = subghz_scan_poll_rssi(source->subghz);
         reading.is_dbm = true;
         reading.valid = true;

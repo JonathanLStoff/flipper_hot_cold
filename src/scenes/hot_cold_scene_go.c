@@ -1,5 +1,7 @@
 #include "../hot_cold_i.h"
 #include "../helpers/ble_scan.h"
+#include <furi_hal_gpio.h>
+#include <furi_hal_resources.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,15 +11,44 @@
 // can track without staring at the screen.
 
 #define GO_TICK_PERIOD_MS 100
+#define GO_SUBGHZ_TICK_PERIOD_MS 35
 #define GO_DBM_FAR -100
 #define GO_DBM_CLOSE -30
+#define GO_COAX_DBM_CEIL -35
 #define GO_SOUND_CLOSE_THRESHOLD 85 // only beep once you're "ON TOP OF IT!"
+
+static const uint32_t go_coax_freq_presets[] = {
+    433920000,
+    315000000,
+    915000000,
+};
+#define GO_COAX_FREQ_COUNT (sizeof(go_coax_freq_presets) / sizeof(go_coax_freq_presets[0]))
 
 static FuriTimer* go_timer = NULL;
 static bool go_speaker_acquired = false;
 static uint32_t go_led_tick_counter = 0;
 static SignalSourceConfig go_config;
 static bool go_link_ok = true;
+
+// Sub-GHz coax tracer state
+static bool go_ema_init = false;
+static float go_ema_dbm = -100.0f;
+static int32_t go_peak_dbm = -120;
+static int32_t go_floor_dbm = -95;
+static bool go_muted = false;
+static size_t go_freq_idx = 0;
+static int32_t go_pulse_min = 0;
+static int32_t go_pulse_max = -127;
+static uint32_t go_pulse_win_start = 0;
+static bool go_pulse_detected = false;
+static uint32_t go_last_beep_ms = 0;
+static bool go_beep_active = false;
+static uint32_t go_beep_end_ms = 0;
+static bool go_touch_detected = false;
+
+static inline bool go_is_subghz_mode(WirelessType t) {
+    return t == WirelessTypeSubGhz || t == WirelessTypeCableFinder;
+}
 
 static int32_t go_percent_from_reading(const SignalReading* reading) {
     if(!reading->valid) return 0;
@@ -46,6 +77,39 @@ static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
         }
     }
 
+    // Sub-GHz / Cable Finder Geiger-counter beep + GPIO 17 touch confirmation tone
+    if(go_is_subghz_mode(app->wireless_type)) {
+        if(go_speaker_acquired) {
+            uint32_t now = furi_get_tick();
+            if(app->wireless_type == WirelessTypeCableFinder && go_touch_detected &&
+               app->sound_enabled && !go_muted) {
+                furi_hal_speaker_start(2400.0f, 0.8f);
+                go_beep_active = true;
+                go_beep_end_ms = now + furi_ms_to_ticks(60);
+                return;
+            }
+            if(go_beep_active && now >= go_beep_end_ms) {
+                furi_hal_speaker_stop();
+                go_beep_active = false;
+            }
+            if(app->sound_enabled && !go_muted && valid && percent > 0) {
+                uint32_t interval_ms = (uint32_t)(600 - (percent * 545 / 100));
+                if(interval_ms < 55) interval_ms = 55;
+                if(!go_beep_active && (now - go_last_beep_ms) >= furi_ms_to_ticks(interval_ms)) {
+                    float freq = 500.0f + ((float)percent * 17.0f);
+                    furi_hal_speaker_start(freq, 0.7f);
+                    go_beep_active = true;
+                    go_last_beep_ms = now;
+                    go_beep_end_ms = now + furi_ms_to_ticks(25);
+                }
+            } else if(go_beep_active) {
+                furi_hal_speaker_stop();
+                go_beep_active = false;
+            }
+        }
+        return;
+    }
+
     // Only beep once you're REALLY close, and only if the user left sound on.
     if(go_speaker_acquired) {
         if(app->sound_enabled && valid && percent >= GO_SOUND_CLOSE_THRESHOLD) {
@@ -55,6 +119,64 @@ static void go_apply_feedback(HotColdApp* app, int32_t percent, bool valid) {
             furi_hal_speaker_stop();
         }
     }
+}
+
+static bool go_subghz_input_cb(InputEvent* event, void* context) {
+    HotColdApp* app = context;
+    if(!app || !go_is_subghz_mode(app->wireless_type)) return false;
+
+    if(event->key == InputKeyBack) {
+        if(event->type == InputTypeShort) {
+            go_muted = !go_muted;
+            if(go_muted && go_speaker_acquired) {
+                furi_hal_speaker_stop();
+                go_beep_active = false;
+            }
+            return true;
+        }
+        if(event->type == InputTypeLong) {
+            scene_manager_previous_scene(app->scene_manager);
+            return true;
+        }
+        return true;
+    }
+
+    if(event->type != InputTypeShort && event->type != InputTypeRepeat && event->type != InputTypeLong) {
+        return false;
+    }
+
+    if(event->key == InputKeyUp) {
+        if(go_floor_dbm < -55) go_floor_dbm += 5;
+        return true;
+    } else if(event->key == InputKeyDown) {
+        if(go_floor_dbm > -105) go_floor_dbm -= 5;
+        return true;
+    } else if(event->key == InputKeyOk) {
+        if(event->type == InputTypeLong && go_ema_init) {
+            go_floor_dbm = (int32_t)go_ema_dbm + 2;
+            if(go_floor_dbm < -105) go_floor_dbm = -105;
+            if(go_floor_dbm > -55) go_floor_dbm = -55;
+        }
+        go_peak_dbm = go_ema_init ? (int32_t)go_ema_dbm : -120;
+        return true;
+    } else if(
+        app->wireless_type == WirelessTypeSubGhz &&
+        (event->key == InputKeyLeft || event->key == InputKeyRight) &&
+        event->type == InputTypeShort) {
+        if(event->key == InputKeyRight) {
+            go_freq_idx = (go_freq_idx + 1) % GO_COAX_FREQ_COUNT;
+        } else {
+            go_freq_idx = (go_freq_idx + GO_COAX_FREQ_COUNT - 1) % GO_COAX_FREQ_COUNT;
+        }
+        app->frequency = go_coax_freq_presets[go_freq_idx];
+        go_config.frequency = app->frequency;
+        signal_source_stop(app->signal_source);
+        signal_source_start(app->signal_source, &go_config);
+        go_ema_init = false;
+        go_peak_dbm = -120;
+        return true;
+    }
+    return false;
 }
 
 static void go_timer_cb(void* context) {
@@ -75,6 +197,49 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
 
     SignalReading reading = signal_source_poll(app->signal_source);
     int32_t percent = go_percent_from_reading(&reading);
+
+    if(go_is_subghz_mode(app->wireless_type) && reading.valid) {
+        int32_t raw = reading.value;
+        if(!go_ema_init) {
+            go_ema_dbm = (float)raw;
+            go_peak_dbm = raw;
+            go_ema_init = true;
+            go_pulse_min = raw;
+            go_pulse_max = raw;
+            go_pulse_win_start = furi_get_tick();
+        } else {
+            go_ema_dbm = go_ema_dbm * 0.65f + (float)raw * 0.35f;
+        }
+        if(raw > go_peak_dbm) go_peak_dbm = raw;
+
+        if(raw < go_pulse_min) go_pulse_min = raw;
+        if(raw > go_pulse_max) go_pulse_max = raw;
+        uint32_t now = furi_get_tick();
+        if((now - go_pulse_win_start) >= furi_ms_to_ticks(400)) {
+            go_pulse_detected = ((go_pulse_max - go_pulse_min) >= 6);
+            go_pulse_min = raw;
+            go_pulse_max = raw;
+            go_pulse_win_start = now;
+        }
+
+        reading.value = (int32_t)(go_ema_dbm + (go_ema_dbm >= 0 ? 0.5f : -0.5f));
+        if((go_led_tick_counter % 10) == 0) {
+            applog(
+                "COAX_RSSI: raw=%ld ema=%ld pk=%ld pulse=%d",
+                (long)raw,
+                (long)reading.value,
+                (long)go_peak_dbm,
+                (int)go_pulse_detected);
+        }
+        int32_t v = reading.value;
+        if(v <= go_floor_dbm) {
+            percent = 0;
+        } else if(v >= GO_COAX_DBM_CEIL) {
+            percent = 100;
+        } else {
+            percent = (v - go_floor_dbm) * 100 / (GO_COAX_DBM_CEIL - go_floor_dbm);
+        }
+    }
 
     // WiFi tracking can quietly stop updating - `foxhunt -w` never taking
     // (the ESP32's serial link hiccups right as it goes out), or dying
@@ -132,8 +297,21 @@ bool hot_cold_scene_go_on_event(void* context, SceneManagerEvent event) {
         } else {
             snprintf(model.config_summary, sizeof(model.config_summary), "Hop 37/38/39");
         }
-    } else if(app->wireless_type == WirelessTypeSubGhz) {
+    } else if(go_is_subghz_mode(app->wireless_type)) {
         snprintf(model.config_summary, sizeof(model.config_summary), "%s", reading.label);
+        model.show_coax_hud = true;
+        model.peak_dbm = go_peak_dbm;
+        model.floor_dbm = go_floor_dbm;
+        model.pulse_detected = go_pulse_detected;
+        model.muted = go_muted;
+        if(app->wireless_type == WirelessTypeCableFinder) {
+            bool pin17_low = !furi_hal_gpio_read(&gpio_ibutton);
+            go_touch_detected = pin17_low && reading.valid && (reading.value >= go_floor_dbm);
+            model.touch_detected = go_touch_detected;
+            if(go_touch_detected) {
+                strlcpy(model.corner_text, "T!", sizeof(model.corner_text));
+            }
+        }
     } else if(app->wireless_type == WirelessTypeInfrared) {
         snprintf(
             model.config_summary,
@@ -167,7 +345,29 @@ void hot_cold_scene_go_on_enter(void* context) {
         app->target_is_client);
 
     go_led_tick_counter = 0;
+    go_ema_init = false;
+    go_peak_dbm = -120;
+    go_floor_dbm = (app->wireless_type == WirelessTypeCableFinder) ? -75 : -95;
+    go_muted = false;
+    go_pulse_detected = false;
+    go_touch_detected = false;
+    go_beep_active = false;
+    go_last_beep_ms = 0;
+    go_freq_idx = 0;
+    if(app->wireless_type == WirelessTypeCableFinder) {
+        app->frequency = 433920000;
+        furi_hal_gpio_init(&gpio_ibutton, GpioModeInput, GpioPullUp, GpioSpeedLow);
+    } else if(app->wireless_type == WirelessTypeSubGhz && app->frequency == 0) {
+        app->frequency = 433920000;
+    }
+    for(size_t i = 0; i < GO_COAX_FREQ_COUNT; i++) {
+        if(app->frequency == go_coax_freq_presets[i]) {
+            go_freq_idx = i;
+            break;
+        }
+    }
     go_speaker_acquired = furi_hal_speaker_acquire(1000);
+    go_view_set_input_callback(app->go_view, go_subghz_input_cb, app);
 
     bool link_ok = true;
     const char* link_error_title = "";
@@ -209,13 +409,19 @@ void hot_cold_scene_go_on_enter(void* context) {
     view_dispatcher_switch_to_view(app->view_dispatcher, HotColdViewGo);
 
     go_timer = furi_timer_alloc(go_timer_cb, FuriTimerTypePeriodic, app);
-    furi_timer_start(go_timer, furi_ms_to_ticks(GO_TICK_PERIOD_MS));
+    uint32_t period = go_is_subghz_mode(app->wireless_type) ? GO_SUBGHZ_TICK_PERIOD_MS : GO_TICK_PERIOD_MS;
+    furi_timer_start(go_timer, furi_ms_to_ticks(period));
 }
 
 void hot_cold_scene_go_on_exit(void* context) {
     HotColdApp* app = context;
 
     applog("go_on_exit");
+    if(app->wireless_type == WirelessTypeCableFinder) {
+        furi_hal_gpio_init(&gpio_ibutton, GpioModeAnalog, GpioPullNo, GpioSpeedLow);
+    }
+    go_touch_detected = false;
+    go_view_set_input_callback(app->go_view, NULL, NULL);
     furi_timer_stop(go_timer);
     furi_timer_free(go_timer);
     go_timer = NULL;

@@ -5,7 +5,17 @@
 
 struct GoView {
     View* view;
+    GoViewInputCallback input_cb;
+    void* input_ctx;
 };
+
+static bool go_view_input_callback(InputEvent* event, void* context) {
+    GoView* go_view = context;
+    if(go_view && go_view->input_cb) {
+        return go_view->input_cb(event, go_view->input_ctx);
+    }
+    return false;
+}
 
 static const char* hot_cold_word(int32_t percent, bool valid) {
     if(!valid) return "SEARCHING...";
@@ -57,6 +67,24 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
         canvas_draw_str_aligned(canvas, 118, 34, AlignRight, AlignCenter, "dBm");
     }
 
+    if(m->show_coax_hud && m->valid) {
+        canvas_set_font(canvas, FontSecondary);
+        char pk[16];
+        char fl[16];
+        snprintf(pk, sizeof(pk), "Pk:%ld", (long)m->peak_dbm);
+        snprintf(fl, sizeof(fl), "Fl:%ld", (long)m->floor_dbm);
+        canvas_draw_str(canvas, 2, 23, pk);
+        canvas_draw_str(canvas, 2, 34, fl);
+        if(m->pulse_detected) {
+            canvas_draw_disc(canvas, 121, 20, 3);
+        } else {
+            canvas_draw_circle(canvas, 121, 20, 3);
+        }
+        if(m->muted) {
+            canvas_draw_str_aligned(canvas, 125, 58, AlignRight, AlignCenter, "MUTE");
+        }
+    }
+
     // --- proximity bar ---
     int32_t percent = m->percent;
     if(percent < 0) percent = 0;
@@ -71,7 +99,12 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
     // --- hot/cold word ---
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str_aligned(
-        canvas, 64, 58, AlignCenter, AlignCenter, hot_cold_word(percent, m->valid));
+        canvas,
+        64,
+        58,
+        AlignCenter,
+        AlignCenter,
+        m->touch_detected ? "CABLE TOUCH!" : hot_cold_word(percent, m->valid));
 
     if(m->below_threshold) {
         canvas_set_font(canvas, FontSecondary);
@@ -88,8 +121,12 @@ static void go_view_draw_callback(Canvas* canvas, void* model) {
 GoView* go_view_alloc(void) {
     GoView* go_view = malloc(sizeof(GoView));
     go_view->view = view_alloc();
+    go_view->input_cb = NULL;
+    go_view->input_ctx = NULL;
     view_allocate_model(go_view->view, ViewModelTypeLocking, sizeof(GoViewModel));
+    view_set_context(go_view->view, go_view);
     view_set_draw_callback(go_view->view, go_view_draw_callback);
+    view_set_input_callback(go_view->view, go_view_input_callback);
 
     with_view_model(
         go_view->view, GoViewModel * model, { memset(model, 0, sizeof(GoViewModel)); }, false);
@@ -109,4 +146,9 @@ View* go_view_get_view(GoView* go_view) {
 void go_view_set_model(GoView* go_view, const GoViewModel* new_model) {
     with_view_model(
         go_view->view, GoViewModel * model, { *model = *new_model; }, true);
+}
+
+void go_view_set_input_callback(GoView* go_view, GoViewInputCallback callback, void* context) {
+    go_view->input_cb = callback;
+    go_view->input_ctx = context;
 }

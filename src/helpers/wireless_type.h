@@ -11,6 +11,7 @@ typedef enum {
     WirelessTypeInfrared,
     WirelessTypeRfid,
     WirelessTypeNfc,
+    WirelessTypeCableFinder,
     WirelessTypeCount,
 } WirelessType;
 
@@ -29,7 +30,7 @@ static inline bool wireless_type_needs_esp32(WirelessType type) {
 // instead - see helpers/signal_source.h.
 static inline bool wireless_type_has_dbm_rssi(WirelessType type) {
     return type == WirelessTypeWifi || type == WirelessTypeBluetooth ||
-           type == WirelessTypeSubGhz;
+           type == WirelessTypeSubGhz || type == WirelessTypeCableFinder;
 }
 
 // WiFi only: Bluetooth's reading comes from the Flipper's own radio in
